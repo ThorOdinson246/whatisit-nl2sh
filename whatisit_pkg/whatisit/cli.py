@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import __version__, engine, fetch, update
 from . import config as cfg_mod
-from .safety import check
+from .safety import check, parse_rules
 
 # Colour only when attached to a terminal, and honour NO_COLOR. Tracked per
 # stream: colour is chosen against stdout but half the output goes to stderr,
@@ -198,6 +198,13 @@ def cmd_query(args, cfg: dict) -> int:
 
     active_prefill = args.prefill_command or cfg.get("prefill_command", False)
 
+    # The user's own safety rules (`safety_rules` in config.json). A rule that
+    # could not be read is said out loud: one that silently does not apply is
+    # worse than none. Stderr, so -q/$(...) output stays clean.
+    rules, problems = parse_rules(cfg.get("safety_rules"))
+    for problem in problems:
+        warn(DIM(f"  note: {problem}"))
+
     try:
         cmds, elapsed, mode = engine.generate(
             prompt, cfg, n=args.num, force_oneshot=args.oneshot, quiet=args.quiet,
@@ -218,7 +225,7 @@ def cmd_query(args, cfg: dict) -> int:
     # documented scripting idiom, so this is the one path that pipes straight
     # into a shell. Warnings go to stderr, leaving stdout clean.
     if args.quiet:
-        findings = check(cmds[0])
+        findings = check(cmds[0], rules)
         if any(sev == "DANGER" for sev, _ in findings):
             warn("whatisit: refusing to emit a command flagged DANGER:")
             print_findings(findings)
@@ -233,7 +240,7 @@ def cmd_query(args, cfg: dict) -> int:
     for i, c in enumerate(cmds):
         label = f"{DIM(f'{i+1}.')} " if len(cmds) > 1 else ""
         out(f"{label}{BOLD(CYAN(c))}")
-        findings = check(c)
+        findings = check(c, rules)
         if findings:
             # The command goes to stdout and warnings to stderr (so that
             # `whatisit ... | sh` still works). Without this flush the two streams
@@ -290,7 +297,7 @@ def cmd_query(args, cfg: dict) -> int:
     else:
         chosen = cmds[0]
 
-    findings = check(chosen)
+    findings = check(chosen, rules)
     danger = any(sev == "DANGER" for sev, _ in findings)
 
     if danger:

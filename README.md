@@ -320,6 +320,25 @@ shells, credential exfiltration, and the same patterns hidden behind `sudo`,
 regression cases run in CI on Python 3.9 through 3.13, on Linux, macOS and
 Windows.
 
+### Your own rules
+
+The built-in rules don't know what matters on your machine. Add a
+`safety_rules` object to `config.json` (`whatisit doctor` prints its path):
+
+```json
+"safety_rules": {
+  "danger": ["/data/prod", "kubectl delete"],
+  "allow": ["curl -s https://internal.example.com"]
+}
+```
+
+Each entry is plain text matched anywhere in the command, not a regex. A
+command containing a `danger` entry is flagged `DANGER` and never auto-run. A
+command containing an `allow` entry has its `CAUTION`s dropped, for a warning
+you've already decided you're fine with. `allow` only ever removes cautions:
+it can't clear a `DANGER`, built-in or one of yours. Entries that can't be
+read are reported on stderr and skipped.
+
 It's a denylist over a Turing-complete language, not a sandbox. Every rule in
 it came from a command this model actually produced during testing, which means
 it covers the mistakes I've seen and not the ones I haven't. Read the command

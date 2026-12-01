@@ -1310,6 +1310,77 @@ def _shell_command_string(verb: str, args: list[str]) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# USER RULES
+#
+# The built-in rules know about machines in general, not about yours. The
+# `safety_rules` object in config.json adds to them:
+#
+#   "safety_rules": {
+#     "danger": ["/data/prod", "kubectl delete"],
+#     "allow":  ["curl -s https://internal.example.com"]
+#   }
+#
+# Every entry is literal text looked for anywhere in the command -- not a regex
+# and not a glob, so a rule cannot be mistyped into matching everything or
+# nothing. `danger` entries flag DANGER. `allow` entries quiet the CAUTIONs on
+# a command that contains one; they never touch a DANGER, built-in or the
+# user's own. A config file must not be able to switch the checker off.
+# ---------------------------------------------------------------------------
+RULE_KINDS = ("danger", "allow")
+
+
+def parse_rules(raw) -> tuple[dict[str, list[str]], list[str]]:
+    """Validate a `safety_rules` config value. Returns (rules, problems).
+
+    Never raises: a hand-edited config must not brick the tool, and one bad
+    entry must not discard the good ones next to it. Each problem is a
+    sentence fit to show the user, since a rule that silently does not apply
+    is worse than no rule.
+    """
+    rules: dict[str, list[str]] = {kind: [] for kind in RULE_KINDS}
+    problems: list[str] = []
+    if raw is None:
+        return rules, problems
+    if not isinstance(raw, dict):
+        return rules, ["safety_rules must be an object with 'danger' and/or 'allow' lists"]
+    for kind, entries in raw.items():
+        if kind not in RULE_KINDS:
+            problems.append(f"safety_rules.{kind} is not a known list (use 'danger' or 'allow')")
+            continue
+        if not isinstance(entries, list):
+            problems.append(f"safety_rules.{kind} must be a list of strings")
+            continue
+        for entry in entries:
+            # An empty pattern is a substring of every command: as a danger
+            # rule it would block everything, as an allow rule it would
+            # silence every caution.
+            text = " ".join(entry.split()) if isinstance(entry, str) else ""
+            if not text:
+                problems.append(f"safety_rules.{kind}: ignoring {entry!r}"
+                                " (entries must be non-empty strings)")
+            elif text not in rules[kind]:
+                rules[kind].append(text)
+    return rules, problems
+
+
+def _apply_rules(findings: list[tuple[str, str]], scan: str,
+                 rules: dict[str, list[str]]) -> list[tuple[str, str]]:
+    """Add the user's danger findings, then drop cautions they allowed."""
+    # Whitespace is collapsed on both sides so `kubectl  delete` matches the
+    # rule `kubectl delete`. The second haystack is the command with its
+    # quoting removed, so `kubectl 'delete'` matches too; it is used for
+    # danger rules only, where matching more is the safe direction.
+    text = " ".join(scan.split())
+    unquoted = " ".join(" ".join(_tokenize(seg)) for seg in split_segments(scan))
+    for pattern in rules.get("danger", ()):
+        if pattern in text or pattern in unquoted:
+            findings.append(("DANGER", f"matches your safety rule {pattern!r}"))
+    if any(pattern in text for pattern in rules.get("allow", ())):
+        findings = [f for f in findings if f[0] == "DANGER"]
+    return findings
+
+
 # shlex accumulates a token with `self.token = self.token + ch`, which is
 # quadratic in the length of a SINGLE token. A remote endpoint is allowed to
 # return up to engine._MAX_RESPONSE_BYTES, so one long unbroken line would sit
@@ -1319,10 +1390,11 @@ def _shell_command_string(verb: str, args: list[str]) -> str | None:
 _MAX_COMMAND_CHARS = 4096
 
 
-def check(command: str) -> list[tuple[str, str]]:
+def check(command: str, rules: dict[str, list[str]] | None = None) -> list[tuple[str, str]]:
     """Return [(severity, reason)]. Empty means nothing flagged.
 
-    severity is "DANGER" (never auto-run) or "CAUTION" (warn only).
+    severity is "DANGER" (never auto-run) or "CAUTION" (warn only). `rules` is
+    the user's own rules as returned by parse_rules(); see USER RULES above.
     """
     if not command or not command.strip():
         return []
@@ -1621,6 +1693,9 @@ def check(command: str) -> list[tuple[str, str]]:
 
     if PLACEHOLDER_RE.search(clean) or PLACEHOLDER_HINT.search(clean):
         findings.append(("CAUTION", "contains a placeholder -- replace it before running"))
+
+    if rules:
+        findings = _apply_rules(findings, clean, rules)
 
     seen, out = set(), []
     for f in findings:
