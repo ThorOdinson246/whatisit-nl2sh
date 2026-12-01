@@ -1184,6 +1184,83 @@ def _pipelines(command: str) -> list[list[str]]:
     return out
 
 
+# Filters that pass their input lines through unchanged, so a filename that
+# left `find` with a space in it still has one when it reaches xargs.
+_LINE_FILTERS = {"grep", "egrep", "fgrep", "sort", "uniq", "head", "tail"}
+
+XARGS_SPLIT_WHY = ("find | xargs splits filenames on spaces -- a name like 'a -b.txt' "
+                   "turns into an option (use find -print0 | xargs -0)")
+
+
+def _xargs_splits_on_whitespace(tokens: list[str]) -> bool:
+    """Is this clause an xargs that word-splits what it reads?
+
+    xargs cuts its input on blanks and newlines unless told otherwise, so one
+    filename with a space becomes two arguments. `-0`/`--null` and
+    `-d`/`--delimiter` change the separator, and `-I`/`-i`/`--replace` switch
+    it to one argument per line; any of them keeps a spaced name whole.
+    """
+    # xargs is itself a wrapper, so _strip_command_prefixes would remove it.
+    # Find it by hand, allowing only other wrappers in front (`sudo xargs`).
+    at = next((n for n, t in enumerate(tokens) if _executable_name(t) == "xargs"), None)
+    if at is None or _strip_command_prefixes(tokens[:at]):
+        return False
+    toks = tokens[at:]
+    value_opts = WRAPPER_VALUE_OPTS["xargs"]
+    whole_line = {"-d", "--delimiter", "-I", "-i", "--replace", "-J"}
+    i = 1
+    while i < len(toks):
+        opt = toks[i]
+        if opt == "--" or not opt.startswith("-"):
+            break
+        name = opt.partition("=")[0]
+        if opt.startswith("--"):
+            if name == "--null" or name in whole_line:
+                return False
+            if name in value_opts and "=" not in opt:
+                i += 1
+        else:
+            # A short bundle: stop at the first letter that takes a value, so
+            # the `0` of `-n10` is a count and not the -0 flag.
+            for pos, letter in enumerate(opt[1:]):
+                short = "-" + letter
+                if letter == "0" or short in whole_line:
+                    return False
+                if short in value_opts:
+                    if not opt[pos + 2:]:
+                        i += 1
+                    break
+        i += 1
+    return True
+
+
+def _find_feeds_splitting_xargs(pipeline: list[str]) -> bool:
+    """`find ... | xargs cmd` with newline output and whitespace splitting.
+
+    From issue #11: "list all files here upto depth 3 sorted by size" produced
+    `find . -maxdepth 3 -type f | xargs ls -Ssh`, which died on a file called
+    `workcomposer --no-sandbox.desktop` -- xargs split the name at the space
+    and ls read the second half as an option. With `rm` on the right the same
+    split deletes a file the user never selected.
+    """
+    raw = [_tokenize(clause) for clause in pipeline]
+    for i, toks in enumerate(raw[:-1]):
+        stripped = _strip_command_prefixes(toks)
+        if not stripped or _executable_name(stripped[0]) != "find":
+            continue
+        # -print0 is the NUL-separated form; -printf output is whatever the
+        # format says and need not be filenames at all.
+        if any(t in ("-print0", "-fprint0", "-printf", "-fprintf") for t in stripped[1:]):
+            continue
+        for later in raw[i + 1:]:
+            if _xargs_splits_on_whitespace(later):
+                return True
+            head = _strip_command_prefixes(later)
+            if not head or _executable_name(head[0]) not in _LINE_FILTERS:
+                break
+    return False
+
+
 def _is_code_interpreter(verb: str) -> bool:
     """Recognize executable names that run source read from standard input.
 
@@ -1345,6 +1422,8 @@ def check(command: str) -> list[tuple[str, str]]:
     # `| sudo /usr/bin/python3 -` execute the same bytes. Tokenize each top-level
     # pipeline, strip those prefixes, and compare executable basenames.
     for pipeline in _pipelines(scan):
+        if _find_feeds_splitting_xargs(pipeline):
+            findings.append(("CAUTION", XARGS_SPLIT_WHY))
         commands = [_strip_command_prefixes(_tokenize(clause)) for clause in pipeline]
         if any(toks and toks[0] == _UNPARSEABLE_ENV_SPLIT for toks in commands):
             findings.append(("DANGER", "env -S string could not be safely parsed"))
