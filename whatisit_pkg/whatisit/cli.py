@@ -892,6 +892,11 @@ class QueryArgs:
          (`find files -name test`), which argparse would reject.
     So: consume flags only while they appear BEFORE the request text, then
     take everything remaining verbatim.
+
+    A flag that takes a value accepts it as the next token (`--num 3`) or
+    attached with `=` (`--num=3`, `-n=3`). The `=` form is recognised only for
+    those flags, so `--execute=1` is still an unknown flag rather than a
+    silently ignored value.
     """
 
     def __init__(self, argv: list[str]):
@@ -908,6 +913,14 @@ class QueryArgs:
             if a == "--":                      # explicit end of flags
                 i += 1
                 break
+            # `--num=3` is `--num 3` with the value attached. Split it only for
+            # a flag that really takes one, so the lookups below see the bare
+            # name and anything else with an `=` stays an unknown flag.
+            attached = None
+            if a.startswith("-") and "=" in a:
+                name, _, val = a.partition("=")
+                if name in _FLAGS_ARG or name in _FLAGS_QUERY_ARG:
+                    a, attached = name, val
             if a in ("-V", "--version"):
                 self.version = True
                 break
@@ -934,14 +947,23 @@ class QueryArgs:
                                    "--oneshot": "oneshot",
                                    "--debug": "debug"}[a], True)
             elif a in _FLAGS_ARG:
-                if i + 1 >= len(argv):
+                if attached is None:
+                    if i + 1 >= len(argv):
+                        raise ValueError(f"{a} needs a number")
+                    attached = argv[i + 1]
+                    i += 1
+                elif not attached:             # `--num=`
                     raise ValueError(f"{a} needs a number")
-                self.num = int(argv[i + 1])
-                i += 1
+                self.num = int(attached)
             elif a in _FLAGS_QUERY_ARG:
-                if i + 1 >= len(argv):
+                if attached is None:
+                    if i + 1 >= len(argv):
+                        raise ValueError(f"{a} needs a value")
+                    attached = argv[i + 1]
+                    i += 1
+                elif not attached:             # `--port=`
                     raise ValueError(f"{a} needs a value")
-                val = argv[i + 1]
+                val = attached
                 if a == "--port":
                     self.port = int(val)
                     if not 1 <= self.port <= 65535:
@@ -960,7 +982,6 @@ class QueryArgs:
                         raise ValueError(f"--idle-timeout must be >= 0, got {self.idle_timeout}")
                 else:
                     self.model = val
-                i += 1
             elif a.startswith("-n") and len(a) > 2 and a[2:].isdigit():
                 self.num = int(a[2:])          # -n3
             elif a.startswith("-"):            # typo'd flag, not request text
@@ -984,7 +1005,10 @@ class QueryArgs:
         # than leaving the user to work it out. A `--` means the user already
         # said they meant it literally, so stay quiet in that case.
         known = _FLAGS_NOARG | _FLAGS_ARG | _FLAGS_QUERY_ARG
-        self.stray_flags = [] if explicit else [w for w in self.words if w in known]
+        valued = _FLAGS_ARG | _FLAGS_QUERY_ARG
+        self.stray_flags = [] if explicit else [
+            w for w in self.words
+            if w in known or ("=" in w and w.partition("=")[0] in valued)]
 
 
 def main(argv=None) -> int:
