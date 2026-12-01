@@ -83,7 +83,7 @@ reviews:
         Flag tests that assert only on substrings or mock return values
         without exercising real behaviour. Asserting that a string appears in
         a generated config does not test that the feature works.
-        Minimum supported Python is 3.9; flag syntax or stdlib usage newer
+        Minimum supported Python is 3.10; flag syntax or stdlib usage newer
         than that.
 
   # The comments in this codebase explain why, not what. Generated docstrings
