@@ -26,15 +26,15 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
         include:
           # The README claims macOS support; prove it on the current version.
           - os: macos-latest
             python-version: "3.12"
           # Windows is unsupported but installable; the bar is "no traceback".
-          # 3.9 catches POSIX-only calls that 3.13 has since gained.
+          # 3.10 catches POSIX-only calls that 3.13 has since gained.
           - os: windows-latest
-            python-version: "3.9"
+            python-version: "3.10"
           - os: windows-latest
             python-version: "3.13"
     steps:
