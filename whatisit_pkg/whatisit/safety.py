@@ -1368,13 +1368,15 @@ def _apply_rules(findings: list[tuple[str, str]], scan: str,
                  rules: dict[str, list[str]]) -> list[tuple[str, str]]:
     """Add the user's danger findings, then drop cautions they allowed."""
     # Whitespace is collapsed on both sides so `kubectl  delete` matches the
-    # rule `kubectl delete`. The second haystack is the command with its
-    # quoting removed, so `kubectl 'delete'` matches too; it is used for
-    # danger rules only, where matching more is the safe direction.
+    # rule `kubectl delete`. Danger rules are also tried against each clause
+    # with its quoting removed, so `kubectl 'delete'` matches too; matching
+    # more is the safe direction there. Clause by clause, never joined: in
+    # `command -v kubectl; delete=false` the two words belong to different
+    # commands.
     text = " ".join(scan.split())
-    unquoted = " ".join(" ".join(_tokenize(seg)) for seg in split_segments(scan))
+    unquoted = [" ".join(_tokenize(seg)) for seg in split_segments(scan)]
     for pattern in rules.get("danger", ()):
-        if pattern in text or pattern in unquoted:
+        if pattern in text or any(pattern in clause for clause in unquoted):
             findings.append(("DANGER", f"matches your safety rule {pattern!r}"))
     if any(pattern in text for pattern in rules.get("allow", ())):
         findings = [f for f in findings if f[0] == "DANGER"]
@@ -1403,6 +1405,12 @@ def check(command: str, rules: dict[str, list[str]] | None = None) -> list[tuple
     # Placeholders are documentation, not shell syntax: the `>` inside
     # `docker exec -it <container-id> sh` was once read as a redirect into /bin.
     scan = PLACEHOLDER_RE.sub("PLACEHOLDER", clean)
+
+    # A command string run by `bash -c` or `eval` is checked again below with
+    # its outer quoting gone. The user's danger rules go with it, or
+    # `bash -c "kubectl 'delete' pod"` hides the phrase behind two layers of
+    # quotes. Allow rules do not: they are judged once, on the whole command.
+    inner_rules = {"danger": rules["danger"]} if rules and rules.get("danger") else None
 
     findings: list[tuple[str, str]] = []
     for pat, why in WHOLE_DANGER:
@@ -1483,14 +1491,14 @@ def check(command: str, rules: dict[str, list[str]] | None = None) -> list[tuple
         # command-string semantics as a standalone `-c`.
         if verb in SHELL_RUNNERS:
             if command_string := _shell_command_string(verb, toks[1:]):
-                findings.extend(check(command_string))
+                findings.extend(check(command_string, inner_rules))
 
         # `eval STRING` is bash's other "run this text as a command" form.
         # Only the single-string case is handled -- `eval $(cmd)` builds the
         # string dynamically and is the same unresolvable-substitution problem
         # as above, not something a static check can chase.
         if verb == "eval" and toks[1:]:
-            findings.extend(check(" ".join(toks[1:])))
+            findings.extend(check(" ".join(toks[1:]), inner_rules))
             continue
 
         args = toks[1:]

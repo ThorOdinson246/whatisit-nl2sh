@@ -30,6 +30,9 @@ class TestDangerRules:
         "sudo kubectl delete ns staging",
         "echo ok && kubectl delete pod web-1",     # any segment
         'bash -c "kubectl delete pod web-1"',      # inside a shell string
+        """bash -c "kubectl 'delete' pod web-1\"""",  # quoted again inside it
+        """sudo sh -c "kubectl 'delete' pod web-1\"""",
+        """eval "kubectl 'delete' pod web-1\"""",
     ])
     def test_matching_command_is_danger(self, command):
         found = check(command, rules(danger=["/data/prod", "kubectl delete"]))
@@ -40,6 +43,8 @@ class TestDangerRules:
         "kubectl get pods",
         "ls /data/staging",
         "kubectl describe pod delete-me",          # both words, not the phrase
+        "command -v kubectl; delete=false",        # the phrase spans two commands
+        "which kubectl && delete_old_logs",
     ])
     def test_other_commands_are_untouched(self, command):
         r = rules(danger=["/data/prod", "kubectl delete"])
@@ -87,6 +92,13 @@ class TestAllowRules:
     def test_allow_cannot_override_the_users_own_danger_rule(self):
         r = rules(danger=["/data/prod"], allow=["ls /data/prod"])
         assert worst(check("ls /data/prod", r)) == "DANGER"
+
+    def test_allow_is_judged_on_the_whole_command_including_a_shell_string(self):
+        # Allow is judged once, on the whole command, not per nested string.
+        command = 'sudo bash -c "curl -s https://internal.example.com/health"'
+        assert worst(check(command)) == "CAUTION"
+        assert check(command, rules(allow=["no such command"])) == check(command)
+        assert check(command, rules(allow=self.ALLOW)) == []
 
     def test_allow_removes_only_cautions(self):
         command = "sudo rm -rf /"
