@@ -287,6 +287,45 @@ class TestCmdQueryQuietDangerRefusal:
 
 # -------------------------------------------------------------------- stop
 
+class TestChatterIsNotSentToTheModel:
+    """Issue #10: `whatisit hello` produced a curl to a third-party API."""
+
+    @pytest.mark.parametrize("argv", [
+        ["hello"], ["hi"], ["Hello!"], ["hey", "there"], ["-t", "hello"],
+        ["good", "morning"], ["thanks"], ["thank", "you!"], ["how", "are", "you?"],
+        ["what's", "up"], ["  HELLO  "], ["-q", "hi"], ["-e", "hello"],
+    ])
+    def test_greeting_exits_2_without_generating(self, monkeypatch, capsys, argv):
+        monkeypatch.setattr(cli.engine, "generate",
+                            lambda *a, **k: pytest.fail("sent to the model"))
+        assert cli.main(argv) == 2
+        cap = capsys.readouterr()
+        # stdout stays empty so `$(whatisit -q hi)` substitutes nothing.
+        assert cap.out == ""
+        assert "is not a request I can turn into a command" in cap.err
+
+    @pytest.mark.parametrize("argv", [
+        ["say", "hello", "to", "everyone", "logged", "in"],
+        ["print", "hello", "world"],
+        ["hello", "world"],
+        ["hi", "show", "disk", "usage"],
+        ["thanks", "now", "list", "the", "files"],
+        ["find", "files", "named", "hello"],
+        ["what's", "up", "with", "port", "8080"],
+    ])
+    def test_request_containing_a_greeting_word_still_reaches_the_model(
+            self, monkeypatch, argv):
+        seen = {}
+
+        def fake_generate(prompt, cfg, **kw):
+            seen["prompt"] = prompt
+            return (["true"], 0.01, "server")
+
+        monkeypatch.setattr(cli.engine, "generate", fake_generate)
+        assert cli.main(argv) == 0
+        assert seen["prompt"] == " ".join(argv)
+
+
 class TestCmdStop:
     @pytest.mark.parametrize("verdict,rc,needle,stream", [
         (True,  0, "server stopped",    "out"),

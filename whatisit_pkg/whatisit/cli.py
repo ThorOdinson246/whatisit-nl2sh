@@ -149,10 +149,32 @@ def _exec_cmd(cmd: str) -> int:
         print(f"whatisit: the shell '{shell}' was not found")
         return 8
 
+# A request that is a greeting or thanks and nothing else. The model was never
+# trained to decline, so it has to emit some command for these, and what it
+# invents is unrelated and not always harmless: issue #10 got a `curl` to a
+# third-party API for "hello". Matched against the WHOLE request, so "say hello
+# to everyone logged in" and "print hello world" still reach the model.
+_CHATTER = {
+    "hi", "hello", "hey", "hi there", "hello there", "hey there",
+    "good morning", "good afternoon", "good evening", "good night",
+    "thanks", "thank you", "thanks a lot", "thank you very much",
+    "how are you", "how are you doing", "whats up", "what's up",
+}
+
+
+def _is_chatter(prompt: str) -> bool:
+    words = re.sub(r"[^\w\s']", " ", prompt.lower()).split()
+    return " ".join(words) in _CHATTER
+
+
 def cmd_query(args, cfg: dict) -> int:
     prompt = " ".join(args.words).strip()
     if not prompt:
         warn("whatisit: nothing to do -- give me a request in plain English")
+        return 2
+    if _is_chatter(prompt):
+        warn(f"whatisit: {prompt!r} is not a request I can turn into a command")
+        warn("          say what you want done:  whatisit list files changed in the last week")
         return 2
 
     # Per-invocation overrides from CLI flags. These win over the saved config
