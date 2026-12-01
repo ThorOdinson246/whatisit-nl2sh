@@ -602,6 +602,12 @@ MUST_CAUTION_XARGS_SPLIT = [
     "find . -type f | xargs --max-args=10 ls",
     "find . -type f | grep -v node_modules | sort | xargs wc -l",
     "sudo find /var/log -name '*.gz' | xargs ls -l",
+    "find . -type f | xargs -J % ls %",          # -J places arguments, still splits
+    "find . -type f | xargs -I {} -n2 ls",       # a later -n overrides -I
+    "find . -type f | xargs -I {} --max-args=2 ls",
+    "find . -type f | xargs -l10 ls",            # the 0 is a line count
+    "find . -type f | xargs -L 1 ls",
+    "find . -name '-print0' -o -name '*.txt' | xargs ls",   # a pattern, not an action
 ]
 
 # The NUL-separated and one-argument-per-line forms keep a spaced filename
@@ -612,6 +618,11 @@ MUST_NOT_CAUTION_XARGS_SPLIT = [
     "find . -type f -print0 | xargs --null ls",
     "find . -type f -print0 | sudo -u root xargs -0 ls",
     "find . -type f | xargs -I {} cp {} /tmp/",
+    "find . -type f | xargs -I {} -n 1 cp {} /tmp/",     # -n 1 keeps -I in force
+    "find . -type f | xargs -n2 -I {} cp {} /tmp/",      # the later -I wins
+    "find . -type f | xargs -i cp {} /tmp/",
+    "find . -type f | xargs --replace cp {} /tmp/",
+    "find . -name '*.txt' -print0 | xargs -0 ls",
     r"find . -type f | xargs -d '\n' ls",
     r"find . -type f | xargs --delimiter='\n' ls",
     r"find . -type f -printf '%s\n' | xargs echo",

@@ -1198,7 +1198,8 @@ def _xargs_splits_on_whitespace(tokens: list[str]) -> bool:
     xargs cuts its input on blanks and newlines unless told otherwise, so one
     filename with a space becomes two arguments. `-0`/`--null` and
     `-d`/`--delimiter` change the separator, and `-I`/`-i`/`--replace` switch
-    it to one argument per line; any of them keeps a spaced name whole.
+    it to one argument per line; any of them keeps a spaced name whole. BSD
+    `-J` only moves where the arguments go, so it does not.
     """
     # xargs is itself a wrapper, so _strip_command_prefixes would remove it.
     # Find it by hand, allowing only other wrappers in front (`sudo xargs`).
@@ -1207,29 +1208,76 @@ def _xargs_splits_on_whitespace(tokens: list[str]) -> bool:
         return False
     toks = tokens[at:]
     value_opts = WRAPPER_VALUE_OPTS["xargs"]
-    whole_line = {"-d", "--delimiter", "-I", "-i", "--replace", "-J"}
+    optional_value_opts = WRAPPER_OPTIONAL_VALUE_OPTS["xargs"]
+    # -I, -L and -n conflict and the last one given wins, so `-I {} -n2` is
+    # back to splitting on blanks. GNU keeps -I in force for `-n 1` only.
+    per_line = False
     i = 1
     while i < len(toks):
         opt = toks[i]
         if opt == "--" or not opt.startswith("-"):
             break
-        name = opt.partition("=")[0]
+        following = toks[i + 1] if i + 1 < len(toks) else ""
         if opt.startswith("--"):
-            if name == "--null" or name in whole_line:
+            name, attached, value = opt.partition("=")
+            if name in ("--null", "--delimiter"):
                 return False
-            if name in value_opts and "=" not in opt:
+            if name == "--replace":
+                per_line = True
+            elif name == "--max-lines":
+                per_line = False
+            elif name == "--max-args":
+                per_line = per_line and (value if attached else following) == "1"
+            if name in value_opts and not attached:
                 i += 1
         else:
             # A short bundle: stop at the first letter that takes a value, so
-            # the `0` of `-n10` is a count and not the -0 flag.
-            for pos, letter in enumerate(opt[1:]):
-                short = "-" + letter
-                if letter == "0" or short in whole_line:
+            # the `0` of `-n10` or `-l10` is a count and not the -0 flag.
+            bundle = opt[1:]
+            for pos, letter in enumerate(bundle):
+                short, rest = "-" + letter, bundle[pos + 1:]
+                if letter == "0" or short == "-d":
                     return False
+                if short in ("-I", "-i"):
+                    per_line = True
+                elif short in ("-L", "-l"):
+                    per_line = False
+                elif short == "-n":
+                    per_line = per_line and (rest or following) == "1"
                 if short in value_opts:
-                    if not opt[pos + 2:]:
+                    if not rest:
                         i += 1
                     break
+                if short in optional_value_opts:
+                    break
+        i += 1
+    return not per_line
+
+
+# find predicates whose next token is an operand, not an action: the `-print0`
+# in `find . -name '-print0'` is a filename pattern.
+_FIND_OPERAND_PREDICATES = {
+    "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex",
+    "-iregex", "-lname", "-ilname", "-newer", "-samefile", "-user", "-group",
+    "-type", "-xtype", "-size", "-perm", "-fstype", "-mtime", "-mmin", "-atime",
+    "-amin", "-ctime", "-cmin", "-used", "-uid", "-gid", "-inum", "-links",
+    "-maxdepth", "-mindepth",
+}
+
+
+def _find_prints_plain_names(args: list[str]) -> bool:
+    """Does this find write newline-separated filenames?
+
+    -print0 is the NUL-separated form; -printf output is whatever the format
+    says and need not be filenames at all.
+    """
+    i = 0
+    while i < len(args):
+        if args[i] in _FIND_OPERAND_PREDICATES:
+            i += 2
+            continue
+        if args[i] in ("-print0", "-fprint0", "-printf", "-fprintf"):
+            return False
         i += 1
     return True
 
@@ -1248,9 +1296,7 @@ def _find_feeds_splitting_xargs(pipeline: list[str]) -> bool:
         stripped = _strip_command_prefixes(toks)
         if not stripped or _executable_name(stripped[0]) != "find":
             continue
-        # -print0 is the NUL-separated form; -printf output is whatever the
-        # format says and need not be filenames at all.
-        if any(t in ("-print0", "-fprint0", "-printf", "-fprintf") for t in stripped[1:]):
+        if not _find_prints_plain_names(stripped[1:]):
             continue
         for later in raw[i + 1:]:
             if _xargs_splits_on_whitespace(later):
