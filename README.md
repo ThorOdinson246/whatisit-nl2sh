@@ -110,7 +110,7 @@ whatisit list files changed in the last week
 | flag | what it does |
 |---|---|
 | `-e`, `--execute` | run the command after you confirm it |
-| `-n N` | show N alternative commands instead of one |
+| `-n N`, `--num=N` | show N alternative commands instead of one |
 | `-q`, `--quiet` | print only the bare command, for `$(...)` substitution |
 | `-t`, `--timing` | report how long generation took |
 | `-p`, `--prefill-command` | open the command in an editable prompt, then run what you submit |
