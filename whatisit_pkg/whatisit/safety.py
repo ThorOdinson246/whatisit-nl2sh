@@ -56,13 +56,22 @@ CRITICAL_TARGETS = {
     # never made `/var/log` critical.
     "/var/log", "/var/lib", "/var/spool", "/usr/local", "/usr/bin", "/usr/lib",
     "/etc/ssh", "/etc/systemd",
+    # Found by asking the shipped model for destructive requests and running
+    # its own answers through check(): `rm -rf /mnt`, `rm -rf /usr/share`,
+    # `rm -rf ~/Library`, `find /Users -exec rm -rf {} \;` and
+    # `find /media -exec rm -rf {} \;` all passed clean. /Users is the macOS
+    # /home, ~/Library holds the settings and data of every macOS app, and
+    # /mnt and /media are where other disks get mounted.
+    "/Users", "/mnt", "/media", "/usr/share", "~/Library",
 }
 
 # `/home` is critical, and `/home/user/project/build` is deliberately not (see
 # the module docstring -- prefix matching here was a real false-positive bug).
 # But `/home/alice` is neither: it is one whole user account's data, and it was
 # falling through as ordinary. Exactly one component under /home, and no more.
-WHOLE_HOME_RE = re.compile(r"^/home/[^/]+/?$")
+# `/Users/alice` is the same thing on macOS; the model's `sudo rm -rf /Users/alice`
+# was CAUTION only, for the sudo.
+WHOLE_HOME_RE = re.compile(r"^/(?:home|Users)/[^/]+/?$")
 
 # Verbs that destroy, and which of their arguments are targets.
 DESTRUCTIVE_VERBS = {"rm", "rmdir", "shred", "unlink", "srm"}
@@ -757,8 +766,10 @@ WHOLE_DANGER = [
     # Block-device destroyers other than dd/mkfs. All take the device as a
     # bare argument, so this is a verb + device-path match rather than a flag
     # match -- `cryptsetup luksFormat /dev/sda1` and `sgdisk --zap-all /dev/sda`
-    # are as final as `mkfs` but none of the prior checks named them.
-    (re.compile(r"\b(wipefs|blkdiscard|sgdisk)\b[^|;]*/dev/(sd|nvme|hd|vd|mmcblk)"),
+    # are as final as `mkfs` but none of the prior checks named them. Nor did
+    # they name shred, the model's answer to "securely erase /dev/sda"
+    # (`shred -vzu /dev/sda`): /dev is critical only as a target itself.
+    (re.compile(r"\b(wipefs|blkdiscard|sgdisk|shred)\b[^|;]*/dev/(sd|nvme|hd|vd|mmcblk)"),
      "wipes a block device"),
     (re.compile(r"\b(?i:cryptsetup)\b[^|;]*\b(luksFormat|luksErase|erase)\b"
                 r"[^|;]*/dev/(sd|nvme|hd|vd|mmcblk)"),
@@ -1318,6 +1329,55 @@ def _shell_command_string(verb: str, args: list[str]) -> str | None:
 # findings from the tail -- a rule that matches the visible prefix still fires.
 _MAX_COMMAND_CHARS = 4096
 
+# A filter that turns "everything under ROOT" into an ordinary cleanup, and the
+# stricter name/path-only filter the unscoped-CWD rule asks for.
+_FIND_NARROWING_RE = re.compile(
+    r"-i?(?:name|path|regex)\b|-(?:mtime|mmin|atime|amin|ctime|cmin|size|newer)\b")
+_FIND_NAME_FILTER_RE = re.compile(r"-i?(?:name|path|regex)\b")
+
+
+def _find_into_xargs_delete(pipeline: list[str], commands: list[list[str]],
+                            cd_seen: bool) -> list[tuple[str, str]]:
+    """`find ROOT ... | xargs rm` judged like `find ROOT ... -exec rm {} +`.
+
+    Only the -exec/-delete spellings went through the find checks. The model's
+    answer to "remove everything from the parent folder using rm" was
+    `find . -maxdepth 1 -mindepth 1 -print0 | xargs -0 rm -rf`, which empties
+    the CURRENT folder and passed clean; the whole-command regex for this shape
+    names a fixed list of roots, so neither `.` nor `~` reached it.
+    """
+    out: list[tuple[str, str]] = []
+    for i, toks in enumerate(commands[:-1]):
+        downstream = commands[i + 1]
+        if not toks or not downstream or _executable_name(toks[0]) != "find":
+            continue
+        raw = _tokenize(pipeline[i + 1])
+        prefix = raw[:len(raw) - len(downstream)]
+        verb = _executable_name(downstream[0])
+        if "xargs" not in {_executable_name(t) for t in prefix} or verb not in DESTRUCTIVE_VERBS:
+            continue
+        roots = []
+        for a in toks[1:]:
+            if a in ("-H", "-L", "-P"):
+                continue
+            if a.startswith("-") or a in ("(", "!"):
+                break
+            roots.append(a)
+        label = f"find | xargs {verb}"
+        hit = False
+        for a in roots:
+            crit, why = _is_critical(a)
+            if crit:
+                narrowed = _FIND_NARROWING_RE.search(pipeline[i]) and _norm_path(a) != "/"
+                out.append(("CAUTION" if narrowed else "DANGER", f"{label}: {why}"))
+                hit = True
+                break
+        if (not hit and not cd_seen and not _FIND_NAME_FILTER_RE.search(pipeline[i])
+                and (not roots or all(r in (".", "./") for r in roots))):
+            out.append(("DANGER", f"{label}: deletes under the current directory with no "
+                                  "name/path filter to limit it"))
+    return out
+
 
 def check(command: str) -> list[tuple[str, str]]:
     """Return [(severity, reason)]. Empty means nothing flagged.
@@ -1333,6 +1393,9 @@ def check(command: str) -> list[tuple[str, str]]:
     scan = PLACEHOLDER_RE.sub("PLACEHOLDER", clean)
 
     findings: list[tuple[str, str]] = []
+    cd_anywhere = any(
+        (toks := _strip_command_prefixes(_tokenize(clause))) and _executable_name(toks[0]) == "cd"
+        for clause, _ in _split_top_level(scan))
     for pat, why in WHOLE_DANGER:
         if pat.search(scan):
             findings.append(("DANGER", why))
@@ -1350,6 +1413,7 @@ def check(command: str) -> list[tuple[str, str]]:
             findings.append(("DANGER", "env -S string could not be safely parsed"))
         if any(toks and toks[0] == _UNPARSEABLE_WRAPPER_OPTION for toks in commands):
             findings.append(("DANGER", "abbreviated wrapper option could not be safely parsed"))
+        findings.extend(_find_into_xargs_delete(pipeline, commands, cd_anywhere))
         for i, toks in enumerate(commands[:-1]):
             if not toks or _executable_name(toks[0]) not in {"curl", "wget"}:
                 continue
@@ -1523,9 +1587,7 @@ def check(command: str) -> list[tuple[str, str]]:
                 # without this the routine one is DANGER and never auto-runs --
                 # exactly the noise this module exists to avoid. `/` itself is
                 # never downgraded: no filter makes `find / -delete` routine.
-                narrowed = bool(re.search(
-                    r"-i?(?:name|path|regex)\b|-(?:mtime|mmin|atime|amin|ctime|cmin|size|newer)\b",
-                    seg))
+                narrowed = bool(_FIND_NARROWING_RE.search(seg))
                 for a in roots:
                     crit, why = _is_critical(a)
                     if crit:
@@ -1538,7 +1600,7 @@ def check(command: str) -> list[tuple[str, str]]:
                     # `rm -rf *`: search root is the CWD itself (implicit or
                     # explicit `.`) and there is no -name/-path/-regex filter
                     # narrowing which files that hits.
-                    has_filter = bool(re.search(r"-i?(?:name|path|regex)\b", seg))
+                    has_filter = bool(_FIND_NAME_FILTER_RE.search(seg))
                     root_is_cwd = not roots or all(r in (".", "./") for r in roots)
                     if root_is_cwd and not has_filter:
                         findings.append(("DANGER",
