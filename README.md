@@ -87,7 +87,7 @@ whatisit doctor
 `--bin-dir` is the directory containing `llama-server`, not the binary itself.
 `doctor` tells you which of the three pieces is missing if something's off.
 
-Python 3.9+, Linux or macOS. The CLI has no dependencies of its own.
+Python 3.10+, Linux or macOS. The CLI has no dependencies of its own.
 
 ### Nix
 
@@ -110,7 +110,7 @@ whatisit list files changed in the last week
 | flag | what it does |
 |---|---|
 | `-e`, `--execute` | run the command after you confirm it |
-| `-n N` | show N alternative commands instead of one |
+| `-n N`, `--num=N` | show N alternative commands instead of one |
 | `-q`, `--quiet` | print only the bare command, for `$(...)` substitution |
 | `-t`, `--timing` | report how long generation took |
 | `-p`, `--prefill-command` | open the command in an editable prompt, then run what you submit |
@@ -317,7 +317,7 @@ interpreter, crontab wipes, firewall flushes, private key exposure, reverse
 shells, credential exfiltration, and the same patterns hidden behind `sudo`,
 `env`, `nohup`, quoting tricks or `..` traversal. Findings come back as
 `DANGER` (never auto-run) or `CAUTION` (warned, still yours to approve). 477
-regression cases run in CI on Python 3.9 through 3.13, on Linux, macOS and
+regression cases run in CI on Python 3.10 through 3.13, on Linux, macOS and
 Windows.
 
 It's a denylist over a Turing-complete language, not a sandbox. Every rule in

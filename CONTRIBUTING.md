@@ -26,7 +26,7 @@ ruff check .
 pytest -q --cov=whatisit
 ```
 
-CI runs the same two commands on Python 3.9 through 3.12 on Linux, plus 3.12
+CI runs the same two commands on Python 3.10 through 3.13 on Linux, plus 3.12
 on macOS. It also builds the wheel and sdist, checks the packaging metadata
 with `twine`, installs both into clean virtualenvs, and asserts that the CLI
 starts and exits with the right codes when no model is present.
