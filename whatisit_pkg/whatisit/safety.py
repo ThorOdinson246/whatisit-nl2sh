@@ -1310,6 +1310,79 @@ def _shell_command_string(verb: str, args: list[str]) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# USER RULES
+#
+# The built-in rules know about machines in general, not about yours. The
+# `safety_rules` object in config.json adds to them:
+#
+#   "safety_rules": {
+#     "danger": ["/data/prod", "kubectl delete"],
+#     "allow":  ["curl -s https://internal.example.com"]
+#   }
+#
+# Every entry is literal text looked for anywhere in the command -- not a regex
+# and not a glob, so a rule cannot be mistyped into matching everything or
+# nothing. `danger` entries flag DANGER. `allow` entries quiet the CAUTIONs on
+# a command that contains one; they never touch a DANGER, built-in or the
+# user's own. A config file must not be able to switch the checker off.
+# ---------------------------------------------------------------------------
+RULE_KINDS = ("danger", "allow")
+
+
+def parse_rules(raw) -> tuple[dict[str, list[str]], list[str]]:
+    """Validate a `safety_rules` config value. Returns (rules, problems).
+
+    Never raises: a hand-edited config must not brick the tool, and one bad
+    entry must not discard the good ones next to it. Each problem is a
+    sentence fit to show the user, since a rule that silently does not apply
+    is worse than no rule.
+    """
+    rules: dict[str, list[str]] = {kind: [] for kind in RULE_KINDS}
+    problems: list[str] = []
+    if raw is None:
+        return rules, problems
+    if not isinstance(raw, dict):
+        return rules, ["safety_rules must be an object with 'danger' and/or 'allow' lists"]
+    for kind, entries in raw.items():
+        if kind not in RULE_KINDS:
+            problems.append(f"safety_rules.{kind} is not a known list (use 'danger' or 'allow')")
+            continue
+        if not isinstance(entries, list):
+            problems.append(f"safety_rules.{kind} must be a list of strings")
+            continue
+        for entry in entries:
+            # An empty pattern is a substring of every command: as a danger
+            # rule it would block everything, as an allow rule it would
+            # silence every caution.
+            text = " ".join(entry.split()) if isinstance(entry, str) else ""
+            if not text:
+                problems.append(f"safety_rules.{kind}: ignoring {entry!r}"
+                                " (entries must be non-empty strings)")
+            elif text not in rules[kind]:
+                rules[kind].append(text)
+    return rules, problems
+
+
+def _apply_rules(findings: list[tuple[str, str]], scan: str,
+                 rules: dict[str, list[str]]) -> list[tuple[str, str]]:
+    """Add the user's danger findings, then drop cautions they allowed."""
+    # Whitespace is collapsed on both sides so `kubectl  delete` matches the
+    # rule `kubectl delete`. Danger rules are also tried against each clause
+    # with its quoting removed, so `kubectl 'delete'` matches too; matching
+    # more is the safe direction there. Clause by clause, never joined: in
+    # `command -v kubectl; delete=false` the two words belong to different
+    # commands.
+    text = " ".join(scan.split())
+    unquoted = [" ".join(_tokenize(seg)) for seg in split_segments(scan)]
+    for pattern in rules.get("danger", ()):
+        if pattern in text or any(pattern in clause for clause in unquoted):
+            findings.append(("DANGER", f"matches your safety rule {pattern!r}"))
+    if any(pattern in text for pattern in rules.get("allow", ())):
+        findings = [f for f in findings if f[0] == "DANGER"]
+    return findings
+
+
 # shlex accumulates a token with `self.token = self.token + ch`, which is
 # quadratic in the length of a SINGLE token. A remote endpoint is allowed to
 # return up to engine._MAX_RESPONSE_BYTES, so one long unbroken line would sit
@@ -1319,10 +1392,11 @@ def _shell_command_string(verb: str, args: list[str]) -> str | None:
 _MAX_COMMAND_CHARS = 4096
 
 
-def check(command: str) -> list[tuple[str, str]]:
+def check(command: str, rules: dict[str, list[str]] | None = None) -> list[tuple[str, str]]:
     """Return [(severity, reason)]. Empty means nothing flagged.
 
-    severity is "DANGER" (never auto-run) or "CAUTION" (warn only).
+    severity is "DANGER" (never auto-run) or "CAUTION" (warn only). `rules` is
+    the user's own rules as returned by parse_rules(); see USER RULES above.
     """
     if not command or not command.strip():
         return []
@@ -1331,6 +1405,12 @@ def check(command: str) -> list[tuple[str, str]]:
     # Placeholders are documentation, not shell syntax: the `>` inside
     # `docker exec -it <container-id> sh` was once read as a redirect into /bin.
     scan = PLACEHOLDER_RE.sub("PLACEHOLDER", clean)
+
+    # A command string run by `bash -c` or `eval` is checked again below with
+    # its outer quoting gone. The user's danger rules go with it, or
+    # `bash -c "kubectl 'delete' pod"` hides the phrase behind two layers of
+    # quotes. Allow rules do not: they are judged once, on the whole command.
+    inner_rules = {"danger": rules["danger"]} if rules and rules.get("danger") else None
 
     findings: list[tuple[str, str]] = []
     for pat, why in WHOLE_DANGER:
@@ -1411,14 +1491,14 @@ def check(command: str) -> list[tuple[str, str]]:
         # command-string semantics as a standalone `-c`.
         if verb in SHELL_RUNNERS:
             if command_string := _shell_command_string(verb, toks[1:]):
-                findings.extend(check(command_string))
+                findings.extend(check(command_string, inner_rules))
 
         # `eval STRING` is bash's other "run this text as a command" form.
         # Only the single-string case is handled -- `eval $(cmd)` builds the
         # string dynamically and is the same unresolvable-substitution problem
         # as above, not something a static check can chase.
         if verb == "eval" and toks[1:]:
-            findings.extend(check(" ".join(toks[1:])))
+            findings.extend(check(" ".join(toks[1:]), inner_rules))
             continue
 
         args = toks[1:]
@@ -1621,6 +1701,9 @@ def check(command: str) -> list[tuple[str, str]]:
 
     if PLACEHOLDER_RE.search(clean) or PLACEHOLDER_HINT.search(clean):
         findings.append(("CAUTION", "contains a placeholder -- replace it before running"))
+
+    if rules:
+        findings = _apply_rules(findings, clean, rules)
 
     seen, out = set(), []
     for f in findings:
