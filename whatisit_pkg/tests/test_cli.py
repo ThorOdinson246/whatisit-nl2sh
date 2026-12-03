@@ -48,6 +48,62 @@ class TestQueryArgsHandParsing:
         assert args.num == 3
         assert args.words == ["compress", "this", "folder"]
 
+    @pytest.mark.parametrize("argv, attr, expected", [
+        (["--num=3", "list", "files"], "num", 3),
+        (["-n=3", "list", "files"], "num", 3),
+        (["--port=8080", "list", "files"], "port", 8080),
+        (["--threads=2", "list", "files"], "threads", 2),
+        (["--ctx-size=4096", "list", "files"], "ctx_size", 4096),
+        (["--idle-timeout=300", "list", "files"], "idle_timeout", 300),
+        (["--model=/tmp/m.gguf", "list", "files"], "model", "/tmp/m.gguf"),
+    ])
+    def test_flag_equals_value_form(self, argv, attr, expected):
+        # Issue #69: `--num=3` used to die with "unknown flag --num=3".
+        args = cli.QueryArgs(argv)
+        assert getattr(args, attr) == expected
+        assert args.words == ["list", "files"]
+
+    def test_flag_equals_value_matches_the_space_form(self):
+        a = cli.QueryArgs(["-e", "--num=3", "--port=8080", "list", "files"])
+        b = cli.QueryArgs(["-e", "--num", "3", "--port", "8080", "list", "files"])
+        assert vars(a) == vars(b)
+
+    def test_flag_equals_value_keeps_a_later_equals_sign(self):
+        # Only the first `=` separates the name from the value.
+        args = cli.QueryArgs(["--model=/tmp/a=b.gguf", "list", "files"])
+        assert args.model == "/tmp/a=b.gguf"
+
+    def test_flag_equals_value_does_not_eat_the_next_word(self):
+        args = cli.QueryArgs(["--num=3", "5", "largest", "files"])
+        assert args.num == 3
+        assert args.words == ["5", "largest", "files"]
+
+    @pytest.mark.parametrize("argv, message", [
+        (["--num=", "list", "files"], "--num needs a number"),
+        (["-n=", "list", "files"], "-n needs a number"),
+        (["--port=", "list", "files"], "--port needs a value"),
+        (["--model="], "--model needs a value"),
+    ])
+    def test_flag_equals_empty_value_raises(self, argv, message):
+        with pytest.raises(ValueError, match=message):
+            cli.QueryArgs(argv)
+
+    def test_flag_equals_value_is_still_range_checked(self):
+        with pytest.raises(ValueError, match="--port must be 1..65535"):
+            cli.QueryArgs(["--port=70000", "list", "files"])
+
+    @pytest.mark.parametrize("argv", [["--execute=1", "list", "files"],
+                                      ["-q=yes", "list", "files"],
+                                      ["--nope=3", "list", "files"]])
+    def test_equals_on_a_flag_without_a_value_is_unknown(self, argv):
+        with pytest.raises(ValueError, match="unknown flag"):
+            cli.QueryArgs(argv)
+
+    def test_flag_equals_value_is_flagged_when_stray(self):
+        args = cli.QueryArgs(["list", "files", "--num=3"])
+        assert args.num == 1
+        assert args.stray_flags == ["--num=3"]
+
     def test_leading_flags_before_request_are_all_consumed(self):
         args = cli.QueryArgs(["-e", "-q", "-t", "count", "lines"])
         assert args.execute is True
