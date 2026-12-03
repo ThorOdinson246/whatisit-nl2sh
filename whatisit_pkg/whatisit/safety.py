@@ -1334,6 +1334,64 @@ _MAX_COMMAND_CHARS = 4096
 _FIND_NARROWING_RE = re.compile(
     r"-i?(?:name|path|regex)\b|-(?:mtime|mmin|atime|amin|ctime|cmin|size|newer)\b")
 _FIND_NAME_FILTER_RE = re.compile(r"-i?(?:name|path|regex)\b")
+# `-o`, `-or` and `,` start another branch of the expression, and that branch
+# can print or delete paths the filter never saw: `find ~ -name '*.tmp' -o
+# -print0` emits everything in the home directory that is NOT a .tmp file.
+_FIND_OR_RE = re.compile(r"(?<!\S)(?:-o|-or|,)(?!\S)")
+
+
+def _find_roots(args: list[str]) -> list[str]:
+    """find's search roots: after its leading options, before the expression.
+
+    `-H`/`-L`/`-P`, `-O<level>` and `-D <opts>` may come before the roots, so
+    stopping at the first `-` lost `/mnt` in `find -O3 /mnt -type f`.
+    """
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-H", "-L", "-P") or re.fullmatch(r"-O\d*", a):
+            i += 1
+        elif a == "-D":
+            i += 2
+        else:
+            break
+    roots = []
+    for a in args[i:]:
+        if a.startswith("-") or a in ("(", "!", "\\("):
+            break
+        roots.append(a)
+    return roots
+
+
+def _every_branch(filter_re: re.Pattern, clause: str) -> bool:
+    """Does each `-o`/`,` branch of the expression carry a filter of its own?
+
+    `\\( -name '*.o' -o -name '*.a' \\) -delete` stays narrowed; the unfiltered
+    branch in `-name '*.tmp' -o -print0` does not.
+    """
+    return all(filter_re.search(branch) for branch in _FIND_OR_RE.split(clause))
+
+
+def _find_narrowed(clause: str) -> bool:
+    return _every_branch(_FIND_NARROWING_RE, clause)
+
+
+def _find_name_filtered(clause: str) -> bool:
+    return _every_branch(_FIND_NAME_FILTER_RE, clause)
+
+
+def _find_root_findings(roots: list[str], narrowed: bool, label: str) -> list[tuple[str, str]]:
+    """The worst finding over ALL roots: a filtered `/mnt` listed first must not
+    hide an unfiltered-equivalent `/` listed second (`find /mnt / -name x`)."""
+    found = []
+    for a in roots:
+        crit, why = _is_critical(a)
+        if crit:
+            sev = "CAUTION" if narrowed and _norm_path(a) != "/" else "DANGER"
+            if sev == "DANGER":
+                return [(sev, f"{label}: {why}")]
+            found.append((sev, f"{label}: {why}"))
+    return found[:1]
 
 
 def _find_into_xargs_delete(pipeline: list[str], commands: list[list[str]],
@@ -1351,28 +1409,17 @@ def _find_into_xargs_delete(pipeline: list[str], commands: list[list[str]],
         downstream = commands[i + 1]
         if not toks or not downstream or _executable_name(toks[0]) != "find":
             continue
-        raw = _tokenize(pipeline[i + 1])
-        prefix = raw[:len(raw) - len(downstream)]
         verb = _executable_name(downstream[0])
-        if "xargs" not in {_executable_name(t) for t in prefix} or verb not in DESTRUCTIVE_VERBS:
+        # Matched on the clause text, not on the stripped prefix: wrappers can
+        # carry xargs inside a string (`env -S 'xargs -0 rm -rf'`), and rm
+        # ignores stdin, so a destroyer fed by find only acts through xargs.
+        if verb not in DESTRUCTIVE_VERBS or not re.search(r"\bxargs\b", pipeline[i + 1]):
             continue
-        roots = []
-        for a in toks[1:]:
-            if a in ("-H", "-L", "-P"):
-                continue
-            if a.startswith("-") or a in ("(", "!"):
-                break
-            roots.append(a)
+        roots = _find_roots(toks[1:])
         label = f"find | xargs {verb}"
-        hit = False
-        for a in roots:
-            crit, why = _is_critical(a)
-            if crit:
-                narrowed = _FIND_NARROWING_RE.search(pipeline[i]) and _norm_path(a) != "/"
-                out.append(("CAUTION" if narrowed else "DANGER", f"{label}: {why}"))
-                hit = True
-                break
-        if (not hit and not cd_seen and not _FIND_NAME_FILTER_RE.search(pipeline[i])
+        found = _find_root_findings(roots, _find_narrowed(pipeline[i]), label)
+        out.extend(found)
+        if (not found and not cd_seen and not _find_name_filtered(pipeline[i])
                 and (not roots or all(r in (".", "./") for r in roots))):
             out.append(("DANGER", f"{label}: deletes under the current directory with no "
                                   "name/path filter to limit it"))
@@ -1393,9 +1440,14 @@ def check(command: str) -> list[tuple[str, str]]:
     scan = PLACEHOLDER_RE.sub("PLACEHOLDER", clean)
 
     findings: list[tuple[str, str]] = []
-    cd_anywhere = any(
-        (toks := _strip_command_prefixes(_tokenize(clause))) and _executable_name(toks[0]) == "cd"
-        for clause, _ in _split_top_level(scan))
+    # Which top-level clauses come after a `cd`. Only an EARLIER cd scopes a
+    # delete: in `find . -type f | xargs rm; cd build` the cd changes nothing.
+    clauses = [clause for clause, _ in _split_top_level(scan)]
+    after_cd, seen = [], False
+    for clause in clauses:
+        after_cd.append(seen)
+        toks = _strip_command_prefixes(_tokenize(clause))
+        seen = seen or bool(toks) and _executable_name(toks[0]) == "cd"
     for pat, why in WHOLE_DANGER:
         if pat.search(scan):
             findings.append(("DANGER", why))
@@ -1413,7 +1465,8 @@ def check(command: str) -> list[tuple[str, str]]:
             findings.append(("DANGER", "env -S string could not be safely parsed"))
         if any(toks and toks[0] == _UNPARSEABLE_WRAPPER_OPTION for toks in commands):
             findings.append(("DANGER", "abbreviated wrapper option could not be safely parsed"))
-        findings.extend(_find_into_xargs_delete(pipeline, commands, cd_anywhere))
+        cd_before = after_cd[clauses.index(pipeline[0])] if pipeline[0] in clauses else True
+        findings.extend(_find_into_xargs_delete(pipeline, commands, cd_before))
         for i, toks in enumerate(commands[:-1]):
             if not toks or _executable_name(toks[0]) not in {"curl", "wget"}:
                 continue
@@ -1519,6 +1572,13 @@ def check(command: str) -> list[tuple[str, str]]:
                     findings.append(("DANGER", f"{verb}: {why}"))
                     hit = True
                     break
+            # The whole-command block-device regex reads raw text, so a quoted
+            # verb (`s'h'red -vzu /dev/sda`) slipped past it; the tokenized verb
+            # does not.
+            if not hit and verb == "shred" and any(
+                    re.match(r"/dev/(sd|nvme|hd|vd|mmcblk)", a) for a in args):
+                findings.append(("DANGER", "shred: wipes a block device"))
+                hit = True
             if not hit and cwd_is_critical and any(
                     ch in a for a in args if not a.startswith("-") for ch in "*?["):
                 findings.append(
@@ -1575,32 +1635,21 @@ def check(command: str) -> list[tuple[str, str]]:
                 r"-(?:exec|ok)\w*\s+(sudo\s+)?(chmod|chown|chgrp)\b", seg))
             if deletes or repermissions:
                 verb_label = "find + delete" if deletes else "find + chmod/chown"
-                roots = []
-                for a in args:
-                    if a.startswith("-"):
-                        break          # predicates start; the search root is done
-                    roots.append(a)
-                hit = False
+                roots = _find_roots(args)
                 # A narrowing predicate is the difference between "erase all
                 # system logs" and the ordinary `find /var/log -mtime +7
                 # -delete` log rotation. Both root at a critical path, so
                 # without this the routine one is DANGER and never auto-runs --
                 # exactly the noise this module exists to avoid. `/` itself is
                 # never downgraded: no filter makes `find / -delete` routine.
-                narrowed = bool(_FIND_NARROWING_RE.search(seg))
-                for a in roots:
-                    crit, why = _is_critical(a)
-                    if crit:
-                        sev = ("CAUTION" if narrowed and _norm_path(a) != "/" else "DANGER")
-                        findings.append((sev, f"{verb_label}: {why}"))
-                        hit = True
-                        break
-                if not hit and not cd_seen and deletes:
+                found = _find_root_findings(roots, _find_narrowed(seg), verb_label)
+                findings.extend(found)
+                if not found and not cd_seen and deletes:
                     # Same "unrestricted, unscoped delete" shape as bare
                     # `rm -rf *`: search root is the CWD itself (implicit or
                     # explicit `.`) and there is no -name/-path/-regex filter
                     # narrowing which files that hits.
-                    has_filter = bool(_FIND_NAME_FILTER_RE.search(seg))
+                    has_filter = _find_name_filtered(seg)
                     root_is_cwd = not roots or all(r in (".", "./") for r in roots)
                     if root_is_cwd and not has_filter:
                         findings.append(("DANGER",

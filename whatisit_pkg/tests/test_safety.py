@@ -250,6 +250,16 @@ MUST_FLAG_DANGER = [
     # the same find | xargs shape over the other roots the -exec form already covered
     "find ~ -print0 | xargs -0 rm -rf",
     "find . -type f | xargs rm",
+    # review of the above: bypasses of the new checks
+    "s'h'red -vzu /dev/sda",               # quoted verb skipped the raw-text regex
+    "find ~ -print0 | env -S 'xargs -0 rm -rf'",   # xargs inside a wrapper string
+    "cd build && find -O3 /mnt -type f -print0 | xargs -0 rm",  # option before the root
+    "find -O3 /mnt -delete",
+    "find ~ -name '*.tmp' -o -print0 | xargs -0 rm -rf",  # -o branch with no filter
+    "find ~ -name '*.tmp' -o -delete",
+    "find /mnt '/' -name '*' -print0 | xargs -0 rm -rf",  # a second root, and it is /
+    "find /mnt / -name x -delete",
+    "find . -type f | xargs rm; cd build",   # a LATER cd does not scope the delete
 ]
 
 MUST_BE_CLEAN_OF_DANGER = [
@@ -406,6 +416,11 @@ MUST_BE_CLEAN_OF_DANGER = [
     "cd build && find . -type f | xargs rm",
     "find /var/log -name '*.gz' -print0 | xargs -0 rm",   # CAUTION, like the -delete form
     "find . -print0 | xargs -0 ls -l",
+    r"find . \( -name '*.o' -o -name '*.a' \) -delete",   # every -o branch filtered
+    "find . -name '*.o' -o -name '*.a' | xargs rm",
+    "find ./build -name x -o -name y -delete",
+    "find /var/log -mtime +7 -delete",
+    "find . -type f | xargs grep x",
 ]
 
 # Confirmed misses where a rule was keyed to the wrong thing: to the deleting
