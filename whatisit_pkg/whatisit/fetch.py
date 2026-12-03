@@ -322,7 +322,7 @@ def download(url: str, dest: Path, sha256: str | None = None,
 def _safe_members(tf: tarfile.TarFile, root: Path):
     """Reject anything that would write outside `root`.
 
-    Python 3.12 has `filter="data"` for this, but the package supports 3.9.
+    Python 3.12 has `filter="data"` for this, but the package supports 3.10.
 
     Symlinks are kept, not skipped: the shared libraries ship as a chain of
     them (libllama-common.so -> .so.0 -> .so.0.17.0) and the loader resolves
