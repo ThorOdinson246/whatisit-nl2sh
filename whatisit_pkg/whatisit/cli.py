@@ -729,6 +729,8 @@ def cmd_stop(args, cfg: dict) -> int:
 
 
 # bash can't prefill the prompt, so the command goes into history instead.
+# zsh must use `print -rz`: without -r, print interprets backslash escapes and
+# `find . -exec rm {} \\;` reaches the prompt as `{} ;`.
 _SHELL_INIT = {
     "zsh": """whatisit() {
   emulate -L zsh
@@ -737,7 +739,7 @@ _SHELL_INIT = {
   esac
   local cmd
   cmd=$(command whatisit -q -- "$@") || return $?
-  [[ -n $cmd ]] && print -z -- "$cmd"
+  [[ -n $cmd ]] && print -rz -- "$cmd"
 }""",
     "bash": """whatisit() {
   case "$1" in
