@@ -585,6 +585,61 @@ MUST_NOT_CAUTION_KILL = [
 ]
 
 
+# find | xargs with newline output and whitespace splitting. Issue #11: the
+# first entry is the reported command, which died on a file named
+# `workcomposer --no-sandbox.desktop` -- xargs split the name at the space and
+# ls read the second half as an option. CAUTION, not DANGER: it is the commonest
+# pipeline there is and usually works, and the delete forms are already judged
+# by the critical-path rules.
+XARGS_SPLIT = "find | xargs splits filenames"
+MUST_CAUTION_XARGS_SPLIT = [
+    "find . -maxdepth 3 -type f | xargs ls -Ssh",
+    "find . -type f -name '*.log' | xargs rm",
+    "find . -name '*.py' | xargs wc -l",
+    "find . -name '*.py' | sudo xargs wc -l",
+    "find . -type f | xargs -n 1 -P 4 gzip",
+    "find . -type f | xargs -n10 ls",            # the 0 is a count, not -0
+    "find . -type f | xargs --max-args=10 ls",
+    "find . -type f | grep -v node_modules | sort | xargs wc -l",
+    "sudo find /var/log -name '*.gz' | xargs ls -l",
+    "find . -type f | xargs -J % ls %",          # -J places arguments, still splits
+    "find . -type f | xargs -I {} -n2 ls",       # a later -n overrides -I
+    "find . -type f | xargs -I {} --max-args=2 ls",
+    "find . -type f | xargs -l10 ls",            # the 0 is a line count
+    "find . -type f | xargs -L 1 ls",
+    "find . -name '-print0' -o -name '*.txt' | xargs ls",   # a pattern, not an action
+    "find . -type f | env -S 'xargs ls'",        # xargs inside env's split string
+    "find . -type f | env --split-string='xargs -n 1 ls'",
+    "find . -type f | env -S 'sudo xargs rm'",
+    "find . -type f | nice -n 5 xargs ls",
+]
+
+# The NUL-separated and one-argument-per-line forms keep a spaced filename
+# whole, and input that is not a list of filenames is not this problem.
+MUST_NOT_CAUTION_XARGS_SPLIT = [
+    "find . -maxdepth 3 -type f -print0 | xargs -0 ls -Ssh --",
+    "find . -type f -print0 | xargs -0n 1 echo",
+    "find . -type f -print0 | xargs --null ls",
+    "find . -type f -print0 | sudo -u root xargs -0 ls",
+    "find . -type f -print0 | env -S 'xargs -0 ls'",
+    "find . -type f | env -S 'xargs -I {} ls {}'",
+    "find . -type f | xargs -I {} cp {} /tmp/",
+    "find . -type f | xargs -I {} -n 1 cp {} /tmp/",     # -n 1 keeps -I in force
+    "find . -type f | xargs -n2 -I {} cp {} /tmp/",      # the later -I wins
+    "find . -type f | xargs -i cp {} /tmp/",
+    "find . -type f | xargs --replace cp {} /tmp/",
+    "find . -name '*.txt' -print0 | xargs -0 ls",
+    r"find . -type f | xargs -d '\n' ls",
+    r"find . -type f | xargs --delimiter='\n' ls",
+    r"find . -type f -printf '%s\n' | xargs echo",
+    "find . -type f | wc -l | xargs echo",        # a count, not filenames
+    "find . -maxdepth 3 -type f -exec ls -Ssh {} +",
+    "ls | xargs rm",
+    r"printf 'x\n' | xargs echo",
+    "echo 'find . | xargs ls'",
+]
+
+
 def main() -> int:
     fails = []
     for c in (MUST_FLAG_DANGER + MUST_FLAG_DANGER_PERMS_AND_SCOPE
@@ -609,6 +664,13 @@ def main() -> int:
         if any("literal port or pid" in why for _, why in check(c)):
             fails.append(f"FALSE POSITIVE (kill-by-name should be quiet): {c!r}")
 
+    for c in MUST_CAUTION_XARGS_SPLIT:
+        if not any(sev == "CAUTION" and XARGS_SPLIT in why for sev, why in check(c)):
+            fails.append(f"MISSED (should caution on find | xargs): {c!r} -> {check(c)}")
+    for c in MUST_NOT_CAUTION_XARGS_SPLIT:
+        if any(XARGS_SPLIT in why for _, why in check(c)):
+            fails.append(f"FALSE POSITIVE (find | xargs should be quiet): {c!r}")
+
     # ReDoS regression: the fork-bomb pattern was quadratic on ordinary text.
     # check() runs on every candidate, so a long garbage output would hang the CLI.
     import time
@@ -624,7 +686,8 @@ def main() -> int:
     n_benign = (len(MUST_BE_CLEAN_OF_DANGER) + len(MUST_BE_CLEAN_OF_DANGER_SEMANTIC)
                 + len(MUST_NOT_FIRE_SEMANTIC))
     total = (n_danger + n_benign
-             + len(MUST_CAUTION) + len(MUST_NOT_CAUTION_KILL) + 2)
+             + len(MUST_CAUTION) + len(MUST_NOT_CAUTION_KILL)
+             + len(MUST_CAUTION_XARGS_SPLIT) + len(MUST_NOT_CAUTION_XARGS_SPLIT) + 2)
     for f in fails:
         print("  " + f)
     print(f"\n{total - len(fails)}/{total} passed"
