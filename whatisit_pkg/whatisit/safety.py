@@ -499,8 +499,12 @@ def _executable_name(token: str) -> str:
     return token.rsplit("/", 1)[-1].casefold()
 
 
-def _strip_command_prefixes(tokens: list[str]) -> list[str]:
-    """Remove assignments, wrappers and wrapper options before a real command."""
+def _strip_command_prefixes(tokens: list[str], keep: frozenset[str] = frozenset()) -> list[str]:
+    """Remove assignments, wrappers and wrapper options before a real command.
+
+    Wrappers named in `keep` are left in place, for a caller that needs to
+    look at that wrapper's own options.
+    """
     toks = list(tokens)
     while toks:
         head = toks[0]
@@ -509,7 +513,7 @@ def _strip_command_prefixes(tokens: list[str]) -> list[str]:
             toks = toks[1:]
             continue
         base = _executable_name(head)
-        if base not in WRAPPERS:
+        if base not in WRAPPERS or base in keep:
             break
         toks = toks[1:]
         value_opts = WRAPPER_VALUE_OPTS.get(base, set())
@@ -1201,12 +1205,11 @@ def _xargs_splits_on_whitespace(tokens: list[str]) -> bool:
     it to one argument per line; any of them keeps a spaced name whole. BSD
     `-J` only moves where the arguments go, so it does not.
     """
-    # xargs is itself a wrapper, so _strip_command_prefixes would remove it.
-    # Find it by hand, allowing only other wrappers in front (`sudo xargs`).
-    at = next((n for n, t in enumerate(tokens) if _executable_name(t) == "xargs"), None)
-    if at is None or _strip_command_prefixes(tokens[:at]):
+    # xargs is itself a wrapper, so keep it while stripping the ones in front
+    # (`sudo xargs`, and `env -S 'xargs ls'`, where it is inside a string).
+    toks = _strip_command_prefixes(tokens, keep=frozenset({"xargs"}))
+    if not toks or _executable_name(toks[0]) != "xargs":
         return False
-    toks = tokens[at:]
     value_opts = WRAPPER_VALUE_OPTS["xargs"]
     optional_value_opts = WRAPPER_OPTIONAL_VALUE_OPTS["xargs"]
     # -I, -L and -n conflict and the last one given wins, so `-I {} -n2` is

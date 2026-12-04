@@ -608,6 +608,10 @@ MUST_CAUTION_XARGS_SPLIT = [
     "find . -type f | xargs -l10 ls",            # the 0 is a line count
     "find . -type f | xargs -L 1 ls",
     "find . -name '-print0' -o -name '*.txt' | xargs ls",   # a pattern, not an action
+    "find . -type f | env -S 'xargs ls'",        # xargs inside env's split string
+    "find . -type f | env --split-string='xargs -n 1 ls'",
+    "find . -type f | env -S 'sudo xargs rm'",
+    "find . -type f | nice -n 5 xargs ls",
 ]
 
 # The NUL-separated and one-argument-per-line forms keep a spaced filename
@@ -617,6 +621,8 @@ MUST_NOT_CAUTION_XARGS_SPLIT = [
     "find . -type f -print0 | xargs -0n 1 echo",
     "find . -type f -print0 | xargs --null ls",
     "find . -type f -print0 | sudo -u root xargs -0 ls",
+    "find . -type f -print0 | env -S 'xargs -0 ls'",
+    "find . -type f | env -S 'xargs -I {} ls {}'",
     "find . -type f | xargs -I {} cp {} /tmp/",
     "find . -type f | xargs -I {} -n 1 cp {} /tmp/",     # -n 1 keeps -I in force
     "find . -type f | xargs -n2 -I {} cp {} /tmp/",      # the later -I wins
