@@ -12,6 +12,8 @@ None of this starts a server or touches the network: engine.generate is
 monkeypatched wherever cmd_query would otherwise call into it.
 """
 import os
+import shutil
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -377,10 +379,36 @@ class TestShellInit:
         line = next(ln for ln in body if 'command whatisit "$@"' in ln)
         assert set(line.split(")")[0].strip().split("|")) >= cli.SUBCOMMANDS | {"-*"}
 
+    def test_zsh_prefills_the_prompt_raw(self, capsys):
+        # `print -z` without -r interprets escapes, which ate the backslash in
+        # `find . -exec rm {} \\;` (#77). zsh is not available in CI, so
+        # assert the raw flag is present.
+        cli.main(["shell-init", "--shell", "zsh"])
+        body = capsys.readouterr().out
+        line = next(ln for ln in body.splitlines() if "print " in ln)
+        flags = line.split("print ")[1].split()[0]
+        assert flags.startswith("-") and "r" in flags and "z" in flags
+
+    @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+    def test_bash_function_keeps_backslashes(self, tmp_path, capsys):
+        cmd = r'find . -name "*.pyc" -exec rm {} \;'
+        fake = tmp_path / "whatisit"
+        fake.write_text("#!/bin/sh\ncat <<'EOF'\n" + cmd + "\nEOF\n")
+        fake.chmod(0o755)
+        cli.main(["shell-init", "--shell", "bash"])
+        body = capsys.readouterr().out
+        script = body + '\nwhatisit remove pyc\nhistory 2\n'
+        res = subprocess.run(
+            ["bash", "-c", "set -o history; " + script],
+            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+            capture_output=True, text=True, check=True)
+        assert res.stdout.splitlines()[0] == cmd
+        assert cmd in res.stdout.splitlines()[1]
+
     def test_detects_the_shell_from_the_environment(self, monkeypatch, capsys):
         monkeypatch.setenv("SHELL", "/usr/local/bin/zsh")
         assert cli.main(["shell-init"]) == 0
-        assert "print -z" in capsys.readouterr().out
+        assert "print -rz" in capsys.readouterr().out
 
     @pytest.mark.parametrize("argv", [["shell-init", "--shell", "fish"], ["shell-init"]])
     def test_unknown_shell_prints_nothing_to_eval(self, monkeypatch, capsys, argv):
