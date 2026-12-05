@@ -77,6 +77,9 @@ WRAPPERS = {"sudo", "doas", "env", "nice", "ionice", "nohup", "command",
             "builtin", "exec", "time", "stdbuf", "setsid", "xargs",
             "busybox", "toybox", "timeout"}
 
+# Reserved words that can open a command: `{ rm -rf /; }`, `then rm -rf /`.
+SHELL_KEYWORDS = {"{", "}", "!", "if", "then", "elif", "else", "while", "until", "do"}
+
 # A second audit found the wrapper strip only ever removed the wrapper's own
 # NAME, not its options -- so `sudo -u root rm -rf /`, `env -i rm -rf /` and
 # `nice -n 19 rm -rf /` all left a flag (`-u`, `-i`, `-n`) as the new first
@@ -507,6 +510,12 @@ def _strip_command_prefixes(tokens: list[str]) -> list[str]:
         if ("=" in head and not head.startswith(("-", "/"))
                 and head.split("=", 1)[0].isidentifier()):
             toks = toks[1:]
+            continue
+        if head in SHELL_KEYWORDS or re.fullmatch(r"[\w.:-]+\(\)", head):
+            toks = toks[1:]
+            continue
+        if head == "function":
+            toks = toks[1:] if len(toks) > 1 and toks[1].endswith("()") else toks[2:]
             continue
         base = _executable_name(head)
         if base not in WRAPPERS:
@@ -1310,6 +1319,59 @@ def _shell_command_string(verb: str, args: list[str]) -> str | None:
     return None
 
 
+def _nested_commands(command: str) -> list[str]:
+    """Bodies of `$(...)`, backticks, `<(...)` and `( ... )` subshells.
+
+    These run, but the clause split reads `(rm -rf /)` as a verb named `(rm`.
+    Double quotes do not stop `$(...)` or backticks, so look inside those too.
+    """
+    command = _decode_ansi_c(command)
+    bodies: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "'" and quote is None:
+            quote = "'"
+        elif ch == '"':
+            quote = None if quote else '"'
+        elif ch == "`":
+            end = command.find("`", i + 1)
+            end = n if end < 0 else end
+            bodies.append(command[i + 1:end])
+            i = end
+        elif command[i:i + 2] == "((" and command[i - 1:i] == "$":
+            i += 1                             # `$((...))` is arithmetic
+        elif ch == "(" and (quote is None or command[i - 1:i] == "$"):
+            depth, j, q = 1, i + 1, None
+            while j < n and depth:
+                c = command[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if q:
+                    q = None if c == q else q
+                elif c in "'\"":
+                    q = c
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                j += 1
+            bodies.append(command[i + 1:j - 1] if depth == 0 else command[i + 1:])
+            i = j - 1
+        i += 1
+    return bodies
+
+
 # shlex accumulates a token with `self.token = self.token + ch`, which is
 # quadratic in the length of a SINGLE token. A remote endpoint is allowed to
 # return up to engine._MAX_RESPONSE_BYTES, so one long unbroken line would sit
@@ -1333,6 +1395,8 @@ def check(command: str) -> list[tuple[str, str]]:
     scan = PLACEHOLDER_RE.sub("PLACEHOLDER", clean)
 
     findings: list[tuple[str, str]] = []
+    for body in _nested_commands(scan):
+        findings.extend(check(body))
     for pat, why in WHOLE_DANGER:
         if pat.search(scan):
             findings.append(("DANGER", why))
