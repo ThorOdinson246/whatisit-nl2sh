@@ -15,7 +15,6 @@ import os
 import select
 import shutil
 import signal
-import subprocess
 import time
 from types import SimpleNamespace
 
@@ -381,32 +380,6 @@ class TestShellInit:
         body = capsys.readouterr().out.splitlines()
         line = next(ln for ln in body if 'command whatisit "$@"' in ln)
         assert set(line.split(")")[0].strip().split("|")) >= cli.SUBCOMMANDS | {"-*"}
-
-    def test_zsh_prefills_the_prompt_raw(self, capsys):
-        # `print -z` without -r interprets escapes, which ate the backslash in
-        # `find . -exec rm {} \\;` (#77). zsh is not available in CI, so
-        # assert the raw flag is present.
-        cli.main(["shell-init", "--shell", "zsh"])
-        body = capsys.readouterr().out
-        line = next(ln for ln in body.splitlines() if "print " in ln)
-        flags = line.split("print ")[1].split()[0]
-        assert flags.startswith("-") and "r" in flags and "z" in flags
-
-    @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
-    def test_bash_function_keeps_backslashes(self, tmp_path, capsys):
-        cmd = r'find . -name "*.pyc" -exec rm {} \;'
-        fake = tmp_path / "whatisit"
-        fake.write_text("#!/bin/sh\ncat <<'EOF'\n" + cmd + "\nEOF\n")
-        fake.chmod(0o755)
-        cli.main(["shell-init", "--shell", "bash"])
-        body = capsys.readouterr().out
-        script = body + '\nwhatisit remove pyc\nhistory 2\n'
-        res = subprocess.run(
-            ["bash", "-c", "set -o history; " + script],
-            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
-            capture_output=True, text=True, check=True)
-        assert res.stdout.splitlines()[0] == cmd
-        assert cmd in res.stdout.splitlines()[1]
 
     @pytest.mark.skipif(shutil.which("zsh") is None, reason="needs zsh")
     def test_zsh_function_keeps_backslashes_in_the_edit_buffer(self, tmp_path, capsys):

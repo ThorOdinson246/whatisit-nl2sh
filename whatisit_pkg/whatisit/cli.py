@@ -729,8 +729,7 @@ def cmd_stop(args, cfg: dict) -> int:
 
 
 # bash can't prefill the prompt, so the command goes into history instead.
-# zsh must use `print -rz`: without -r, print interprets backslash escapes and
-# `find . -exec rm {} \\;` reaches the prompt as `{} ;`.
+# zsh needs `print -rz`: without -r, print eats the backslash in `{} \\;` (#77).
 _SHELL_INIT = {
     "zsh": """whatisit() {
   emulate -L zsh
