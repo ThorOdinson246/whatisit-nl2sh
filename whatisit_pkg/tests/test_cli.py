@@ -380,7 +380,7 @@ class TestShellInit:
     def test_detects_the_shell_from_the_environment(self, monkeypatch, capsys):
         monkeypatch.setenv("SHELL", "/usr/local/bin/zsh")
         assert cli.main(["shell-init"]) == 0
-        assert "print -z" in capsys.readouterr().out
+        assert "print -rz" in capsys.readouterr().out
 
     @pytest.mark.parametrize("argv", [["shell-init", "--shell", "fish"], ["shell-init"]])
     def test_unknown_shell_prints_nothing_to_eval(self, monkeypatch, capsys, argv):
