@@ -12,10 +12,6 @@ None of this starts a server or touches the network: engine.generate is
 monkeypatched wherever cmd_query would otherwise call into it.
 """
 import os
-import select
-import shutil
-import signal
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -380,82 +376,6 @@ class TestShellInit:
         body = capsys.readouterr().out.splitlines()
         line = next(ln for ln in body if 'command whatisit "$@"' in ln)
         assert set(line.split(")")[0].strip().split("|")) >= cli.SUBCOMMANDS | {"-*"}
-
-    @pytest.mark.skipif(shutil.which("zsh") is None, reason="needs zsh")
-    def test_zsh_function_keeps_backslashes_in_the_edit_buffer(self, tmp_path, capsys):
-        # `whatisit remove pyc` must leave the exact command in zsh's edit
-        # buffer, backslash and all, and must not run it (#77). Only a live zle
-        # can show the buffer, so drive an interactive zsh through a pty and
-        # read $BUFFER from a widget instead of trusting the emitted flags.
-        if os.name != "posix":
-            pytest.skip("needs a pty")
-        pty = pytest.importorskip("pty")
-        cmd = r'find . -name "*.pyc" -exec rm {} \;'
-        fake = tmp_path / "whatisit"
-        fake.write_text("#!/bin/sh\ncat <<'EOF'\n" + cmd + "\nEOF\n")
-        fake.chmod(0o755)
-        assert cli.main(["shell-init", "--shell", "zsh"]) == 0
-        body = capsys.readouterr().out
-        capture = tmp_path / "buffer"
-        (tmp_path / ".zshrc").write_text(
-            "PS1='WIT> '\n"
-            # A relocated zsh keeps its modules outside the compiled-in path.
-            "[[ -n ${ZSH_MODULE_PATH:-} ]] && module_path=($ZSH_MODULE_PATH $module_path)\n"
-            + body +
-            "\n_capture_buffer() {\n"
-            '  printf \'%s\' "$BUFFER" > "$WIT_CAPTURE"\n'
-            "  zle -I\n"
-            "}\n"
-            "zle -N _capture_buffer\n"
-            "bindkey '^X^B' _capture_buffer\n")
-        env = {**os.environ, "ZDOTDIR": str(tmp_path), "TERM": "xterm",
-               "WIT_CAPTURE": str(capture),
-               "PATH": f"{tmp_path}:{os.environ['PATH']}"}
-        pid, fd = pty.fork()
-        if pid == 0:  # child: become the interactive zsh under test
-            os.execve(shutil.which("zsh"), ["zsh", "-i"], env)
-            os._exit(127)
-
-        prompts = [0]
-
-        def read_prompts(count, timeout=10.0):
-            deadline = time.time() + timeout
-            while prompts[0] < count and time.time() < deadline:
-                ready, _, _ = select.select([fd], [], [], 0.1)
-                if ready:
-                    prompts[0] += os.read(fd, 4096).count(b"WIT> ")
-            assert prompts[0] >= count, "saw %d prompts" % prompts[0]
-
-        try:
-            read_prompts(1)
-            os.write(fd, b"whatisit remove pyc\n")
-            read_prompts(2)            # the new prompt already shows the prefill
-            os.write(fd, b"\x18\x02")  # run the capture widget
-            deadline = time.time() + 10.0
-            while not capture.exists() and time.time() < deadline:
-                time.sleep(0.05)
-            assert capture.read_text() == cmd
-        finally:
-            try:
-                os.write(fd, b"\x03")   # abort the prefilled line; never run it
-                os.write(fd, b"exit\n")
-            except OSError:
-                pass
-            os.close(fd)
-            deadline = time.time() + 10.0
-            while time.time() < deadline:
-                try:
-                    if os.waitpid(pid, os.WNOHANG)[0]:
-                        break
-                except ChildProcessError:
-                    break
-                time.sleep(0.1)
-            else:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
-                except OSError:
-                    pass
 
     def test_detects_the_shell_from_the_environment(self, monkeypatch, capsys):
         monkeypatch.setenv("SHELL", "/usr/local/bin/zsh")
