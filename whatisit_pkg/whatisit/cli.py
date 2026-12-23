@@ -149,6 +149,17 @@ def _exec_cmd(cmd: str) -> int:
         print(f"whatisit: the shell '{shell}' was not found")
         return 8
 
+def _show_notices(cfg: dict) -> None:
+    if not sys.stderr.isatty():
+        return
+    try:
+        msgs = update.notices(cfg)
+    except Exception:
+        msgs = []
+    for msg in msgs:
+        warn(YELLOW(f"  {msg}"))
+
+
 def cmd_query(args, cfg: dict) -> int:
     prompt = " ".join(args.words).strip()
     if not prompt:
@@ -228,6 +239,8 @@ def cmd_query(args, cfg: dict) -> int:
             sys.stdout.flush()
             print_findings(findings)
         _warn_stray_flags(args)
+        if cfg_mod.env("SHELL_INIT"):
+            _show_notices(cfg)
         return 0
 
     for i, c in enumerate(cmds):
@@ -246,13 +259,8 @@ def cmd_query(args, cfg: dict) -> int:
     # never printed after messages that refer to it.
     sys.stdout.flush()
     _warn_stray_flags(args)
-    if sys.stdout.isatty() and sys.stderr.isatty():
-        try:
-            msgs = update.notices(cfg)
-        except Exception:
-            msgs = []
-        for msg in msgs:
-            warn(YELLOW(f"  {msg}"))
+    if sys.stdout.isatty():
+        _show_notices(cfg)
 
     # Opt-in only (`whatisit config --set log_queries=true`). Shell requests can
     # contain hostnames, paths and credentials, so this is never on by default
@@ -737,7 +745,7 @@ _SHELL_INIT = {
     %(passthrough)s) command whatisit "$@"; return $? ;;
   esac
   local cmd
-  cmd=$(command whatisit -q -- "$@") || return $?
+  cmd=$(WHATISIT_SHELL_INIT=1 command whatisit -q -- "$@") || return $?
   [[ -n $cmd ]] && print -rz -- "$cmd"
 }""",
     "bash": """whatisit() {
@@ -745,7 +753,7 @@ _SHELL_INIT = {
     %(passthrough)s) command whatisit "$@"; return $? ;;
   esac
   local cmd
-  cmd=$(command whatisit -q -- "$@") || return $?
+  cmd=$(WHATISIT_SHELL_INIT=1 command whatisit -q -- "$@") || return $?
   [ -n "$cmd" ] || return 0
   printf '%%s\\n' "$cmd"
   history -s "$cmd"

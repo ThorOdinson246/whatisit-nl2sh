@@ -368,7 +368,7 @@ class TestShellInit:
         assert cli.main(["shell-init", "--shell", shell]) == 0
         body = capsys.readouterr().out
         assert body.startswith("whatisit()")
-        assert "command whatisit -q --" in body
+        assert "WHATISIT_SHELL_INIT=1 command whatisit -q --" in body
 
     @pytest.mark.parametrize("shell", ["zsh", "bash"])
     def test_subcommands_and_flags_pass_through(self, capsys, shell):
@@ -742,6 +742,13 @@ class TestUpdateNotices:
         self._tty(monkeypatch, True, True)
         assert cli.main(["-q", "list", "files"]) == 0
         assert shown == [] and capsys.readouterr().out == "ls\n"
+
+    @pytest.mark.parametrize("err,expected", [(True, [1]), (False, [])])
+    def test_shown_through_the_shell_function(self, shown, monkeypatch, capsys, err, expected):
+        monkeypatch.setenv("WHATISIT_SHELL_INIT", "1")
+        self._tty(monkeypatch, False, err)
+        assert cli.main(["-q", "list", "files"]) == 0
+        assert shown == expected and capsys.readouterr().out == "ls\n"
 
     def test_a_failing_check_never_breaks_the_query(self, shown, monkeypatch):
         self._tty(monkeypatch, True, True)
