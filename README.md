@@ -316,7 +316,7 @@ chown across system paths, fork bombs, remote content piped into a shell or
 interpreter, crontab wipes, firewall flushes, private key exposure, reverse
 shells, credential exfiltration, and the same patterns hidden behind `sudo`,
 `env`, `nohup`, quoting tricks or `..` traversal. Findings come back as
-`DANGER` (never auto-run) or `CAUTION` (warned, still yours to approve). 477
+`DANGER` (never auto-run) or `CAUTION` (warned, still yours to approve). 562
 regression cases run in CI on Python 3.10 through 3.13, on Linux, macOS and
 Windows.
 

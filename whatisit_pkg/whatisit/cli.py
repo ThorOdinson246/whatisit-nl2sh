@@ -914,9 +914,6 @@ class QueryArgs:
             if a == "--":                      # explicit end of flags
                 i += 1
                 break
-            # `--num=3` is `--num 3` with the value attached. Split it only for
-            # a flag that really takes one, so the lookups below see the bare
-            # name and anything else with an `=` stays an unknown flag.
             attached = None
             if a.startswith("-") and "=" in a:
                 name, _, val = a.partition("=")
