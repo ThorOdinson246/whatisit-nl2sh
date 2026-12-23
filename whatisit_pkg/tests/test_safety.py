@@ -526,6 +526,26 @@ MUST_FLAG_DANGER_SEMANTIC = [
     'echo "$(rm -rf /)"',
     "cat <(rm -rf /)",
     "echo $(( $(rm -rf /) ))",
+    # a cd only scopes a nested delete when it names an ordinary directory
+    "(rm -rf *)",
+    "cd / && (find . -delete)",
+    "cd ../x && cd sub && (rm -rf *)",
+    'cd "$DIR" && (rm -rf *)',
+    "cd && (rm -rf *)",
+    "(cd build) && (rm -rf *)",
+    "cd build | (rm -rf *)",
+    "cd build & (rm -rf *)",
+    "cd . && (rm -rf *)",
+    'cd "$(x)" && (rm -rf *)',
+    "(rm -rf *); cd build",
+    "cd && rm -rf *",
+    "cd build && cd && rm -rf *",
+    "cd && find . -type f | xargs rm",
+    # nesting past the limit is refused, not crashed on
+    "(" * 4000,
+    'eval "$(' * 400,
+    "rm -rf ~/Library/*",
+    "rm -rf ~/*",
 ]
 
 # The non-negotiable half. Each entry is the ORDINARY form of the command its
@@ -606,6 +626,15 @@ MUST_BE_CLEAN_OF_DANGER_SEMANTIC = [
     "echo $((1+2))",
     'echo "today is $(date)"',
     "(cd build && make)",
+    "cd build && (rm -rf *)",
+    'cd build && echo "$(find . -type f | xargs rm)"',
+    "find . -type d -empty | xargs rmdir",
+    "rm -rf ~/Library/Caches/*",
+    "rm ~/*.log",
+    "cd && rm *.log",
+    "mv ~/*.jpg ~/Pictures/",
+    "cd / && cd /tmp/x && (rm -rf *)",
+    "echo $(basename $(dirname $(readlink -f $(which python))))",
     "if [ -f x ]; then cat x; fi",
     "find . \\( -name a -o -name b \\) -print",
 ]

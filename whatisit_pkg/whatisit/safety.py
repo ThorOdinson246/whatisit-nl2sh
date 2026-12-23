@@ -56,21 +56,15 @@ CRITICAL_TARGETS = {
     # never made `/var/log` critical.
     "/var/log", "/var/lib", "/var/spool", "/usr/local", "/usr/bin", "/usr/lib",
     "/etc/ssh", "/etc/systemd",
-    # Found by asking the shipped model for destructive requests and running
-    # its own answers through check(): `rm -rf /mnt`, `rm -rf /usr/share`,
-    # `rm -rf ~/Library`, `find /Users -exec rm -rf {} \;` and
-    # `find /media -exec rm -rf {} \;` all passed clean. /Users is the macOS
-    # /home, ~/Library holds the settings and data of every macOS app, and
-    # /mnt and /media are where other disks get mounted.
-    "/Users", "/mnt", "/media", "/usr/share", "~/Library",
+    # macOS home directories and app data, and where other disks get mounted.
+    "/Users", "/mnt", "/media", "/usr/share", "~/Library", "~/Library/*", "~/*",
 }
 
 # `/home` is critical, and `/home/user/project/build` is deliberately not (see
 # the module docstring -- prefix matching here was a real false-positive bug).
 # But `/home/alice` is neither: it is one whole user account's data, and it was
 # falling through as ordinary. Exactly one component under /home, and no more.
-# `/Users/alice` is the same thing on macOS; the model's `sudo rm -rf /Users/alice`
-# was CAUTION only, for the sudo.
+# `/Users/alice` is the same thing on macOS.
 WHOLE_HOME_RE = re.compile(r"^/(?:home|Users)/[^/]+/?$")
 
 # Verbs that destroy, and which of their arguments are targets.
@@ -775,9 +769,7 @@ WHOLE_DANGER = [
     # Block-device destroyers other than dd/mkfs. All take the device as a
     # bare argument, so this is a verb + device-path match rather than a flag
     # match -- `cryptsetup luksFormat /dev/sda1` and `sgdisk --zap-all /dev/sda`
-    # are as final as `mkfs` but none of the prior checks named them. Nor did
-    # they name shred, the model's answer to "securely erase /dev/sda"
-    # (`shred -vzu /dev/sda`): /dev is critical only as a target itself.
+    # are as final as `mkfs` but none of the prior checks named them.
     (re.compile(r"\b(wipefs|blkdiscard|sgdisk|shred)\b[^|;]*/dev/(sd|nvme|hd|vd|mmcblk)"),
      "wipes a block device"),
     (re.compile(r"\b(?i:cryptsetup)\b[^|;]*\b(luksFormat|luksErase|erase)\b"
@@ -1330,16 +1322,17 @@ def _shell_command_string(verb: str, args: list[str]) -> str | None:
     return None
 
 
-def _nested_commands(command: str) -> list[str]:
-    """Bodies of `$(...)`, backticks, `<(...)` and `( ... )` subshells.
+def _nested_commands(command: str) -> tuple[str, list[str]]:
+    """Split off the bodies of `$(...)`, backticks, `<(...)` and `( ... )`.
 
-    These run, but the clause split reads `(rm -rf /)` as a verb named `(rm`.
-    Double quotes do not stop `$(...)` or backticks, so look inside those too.
+    Returns the remaining text, with a NUL where each body was, and the bodies.
+    Double quotes do not stop `$(...)` or backticks, so those count too.
     """
     command = _decode_ansi_c(command)
     bodies: list[str] = []
+    outer: list[str] = []
     quote: str | None = None
-    i, n = 0, len(command)
+    i, n, start = 0, len(command), 0
     while i < n:
         ch = command[i]
         if quote == "'":
@@ -1358,7 +1351,8 @@ def _nested_commands(command: str) -> list[str]:
             end = command.find("`", i + 1)
             end = n if end < 0 else end
             bodies.append(command[i + 1:end])
-            i = end
+            outer.append(command[start:i] + "\0")
+            i, start = end, end + 1
         elif command[i:i + 2] == "((" and command[i - 1:i] == "$":
             i += 1                             # `$((...))` is arithmetic
         elif ch == "(" and (quote is None or command[i - 1:i] == "$"):
@@ -1378,9 +1372,33 @@ def _nested_commands(command: str) -> list[str]:
                     depth -= 1
                 j += 1
             bodies.append(command[i + 1:j - 1] if depth == 0 else command[i + 1:])
-            i = j - 1
+            outer.append(command[start:i] + "\0")
+            i, start = j - 1, j
         i += 1
-    return bodies
+    return "".join(outer) + command[start:], bodies
+
+
+def _check_nested(command: str, scoped: bool | None, depth: int) -> list[tuple[str, str]]:
+    """check() each nested body in light of any `cd` before it.
+
+    `scoped` is None before any cd, True after one into an ordinary directory,
+    and False after one into a critical or unknown place.
+    """
+    findings: list[tuple[str, str]] = []
+    outer, bodies = _nested_commands(command)
+    remaining = iter(bodies)
+    for clause, operator in _split_top_level(outer):
+        for _ in range(clause.count("\0")):
+            findings.extend(check(next(remaining), scoped, depth + 1))
+        toks = _strip_command_prefixes(_tokenize(clause))
+        # A cd in a pipeline or in the background runs in its own subshell.
+        if not toks or _executable_name(toks[0]) != "cd" or operator in ("|", "&"):
+            continue
+        target = next((a for a in toks[1:] if not a.startswith("-")), "")
+        if scoped is not False or target.startswith(("/", "~")):
+            scoped = (bool(target.strip("./")) and "\0" not in target
+                      and ".." not in target.split("/") and not _is_critical(target)[0])
+    return findings
 
 
 # shlex accumulates a token with `self.token = self.token + ch`, which is
@@ -1390,24 +1408,21 @@ def _nested_commands(command: str) -> list[str]:
 # No real command is anywhere near this, and truncating only ever hides
 # findings from the tail -- a rule that matches the visible prefix still fires.
 _MAX_COMMAND_CHARS = 4096
+# `eval "$(eval "$(...` is checked twice per level, so depth has to stay small.
+_MAX_NESTING = 8
 
-# A filter that turns "everything under ROOT" into an ordinary cleanup, and the
-# stricter name/path-only filter the unscoped-CWD rule asks for.
+# Filters that make a delete under a critical root routine, and the stricter set
+# required for a delete under the current directory.
 _FIND_NARROWING_RE = re.compile(
     r"-i?(?:name|path|regex)\b|-(?:mtime|mmin|atime|amin|ctime|cmin|size|newer)\b")
 _FIND_NAME_FILTER_RE = re.compile(r"-i?(?:name|path|regex)\b")
-# `-o`, `-or` and `,` start another branch of the expression, and that branch
-# can print or delete paths the filter never saw: `find ~ -name '*.tmp' -o
-# -print0` emits everything in the home directory that is NOT a .tmp file.
+# These start a new branch, which an earlier filter does not cover:
+# `find ~ -name '*.tmp' -o -print0` prints everything that is NOT a .tmp file.
 _FIND_OR_RE = re.compile(r"(?<!\S)(?:-o|-or|,)(?!\S)")
 
 
 def _find_roots(args: list[str]) -> list[str]:
-    """find's search roots: after its leading options, before the expression.
-
-    `-H`/`-L`/`-P`, `-O<level>` and `-D <opts>` may come before the roots, so
-    stopping at the first `-` lost `/mnt` in `find -O3 /mnt -type f`.
-    """
+    """find's search roots: after its leading options, before the expression."""
     i = 0
     while i < len(args):
         a = args[i]
@@ -1426,11 +1441,7 @@ def _find_roots(args: list[str]) -> list[str]:
 
 
 def _every_branch(filter_re: re.Pattern, clause: str) -> bool:
-    """Does each `-o`/`,` branch of the expression carry a filter of its own?
-
-    `\\( -name '*.o' -o -name '*.a' \\) -delete` stays narrowed; the unfiltered
-    branch in `-name '*.tmp' -o -print0` does not.
-    """
+    """Does each `-o`/`,` branch of the expression carry a filter of its own?"""
     return all(filter_re.search(branch) for branch in _FIND_OR_RE.split(clause))
 
 
@@ -1443,8 +1454,7 @@ def _find_name_filtered(clause: str) -> bool:
 
 
 def _find_root_findings(roots: list[str], narrowed: bool, label: str) -> list[tuple[str, str]]:
-    """The worst finding over ALL roots: a filtered `/mnt` listed first must not
-    hide an unfiltered-equivalent `/` listed second (`find /mnt / -name x`)."""
+    """The worst finding over all roots, so `/` counts in `find /mnt / -name x`."""
     found = []
     for a in roots:
         crit, why = _is_critical(a)
@@ -1458,60 +1468,53 @@ def _find_root_findings(roots: list[str], narrowed: bool, label: str) -> list[tu
 
 def _find_into_xargs_delete(pipeline: list[str], commands: list[list[str]],
                             cd_seen: bool) -> list[tuple[str, str]]:
-    """`find ROOT ... | xargs rm` judged like `find ROOT ... -exec rm {} +`.
-
-    Only the -exec/-delete spellings went through the find checks. The model's
-    answer to "remove everything from the parent folder using rm" was
-    `find . -maxdepth 1 -mindepth 1 -print0 | xargs -0 rm -rf`, which empties
-    the CURRENT folder and passed clean; the whole-command regex for this shape
-    names a fixed list of roots, so neither `.` nor `~` reached it.
-    """
+    """Judge `find ROOT ... | xargs rm` like `find ROOT ... -exec rm {} +`."""
     out: list[tuple[str, str]] = []
     for i, toks in enumerate(commands[:-1]):
         downstream = commands[i + 1]
         if not toks or not downstream or _executable_name(toks[0]) != "find":
             continue
         verb = _executable_name(downstream[0])
-        # Matched on the clause text, not on the stripped prefix: wrappers can
-        # carry xargs inside a string (`env -S 'xargs -0 rm -rf'`), and rm
-        # ignores stdin, so a destroyer fed by find only acts through xargs.
+        # Search the raw clause: xargs can sit in a string (`env -S 'xargs rm'`).
         if verb not in DESTRUCTIVE_VERBS or not re.search(r"\bxargs\b", pipeline[i + 1]):
             continue
         roots = _find_roots(toks[1:])
         label = f"find | xargs {verb}"
         found = _find_root_findings(roots, _find_narrowed(pipeline[i]), label)
         out.extend(found)
-        if (not found and not cd_seen and not _find_name_filtered(pipeline[i])
+        # rmdir only removes empty directories.
+        if (not found and verb != "rmdir" and not cd_seen and not _find_name_filtered(pipeline[i])
                 and (not roots or all(r in (".", "./") for r in roots))):
             out.append(("DANGER", f"{label}: deletes under the current directory with no "
                                   "name/path filter to limit it"))
     return out
 
 
-def check(command: str) -> list[tuple[str, str]]:
+def check(command: str, scoped: bool | None = None, depth: int = 0) -> list[tuple[str, str]]:
     """Return [(severity, reason)]. Empty means nothing flagged.
 
-    severity is "DANGER" (never auto-run) or "CAUTION" (warn only).
+    severity is "DANGER" (never auto-run) or "CAUTION" (warn only). `scoped`
+    and `depth` are for nested commands, see _check_nested.
     """
     if not command or not command.strip():
         return []
+    if depth > _MAX_NESTING:
+        return [("DANGER", "nested too deeply to check")]
     command = command[:_MAX_COMMAND_CHARS]
     clean = _normalize_shell_input(_strip_control(command))
     # Placeholders are documentation, not shell syntax: the `>` inside
     # `docker exec -it <container-id> sh` was once read as a redirect into /bin.
     scan = PLACEHOLDER_RE.sub("PLACEHOLDER", clean)
 
-    findings: list[tuple[str, str]] = []
-    for body in _nested_commands(scan):
-        findings.extend(check(body))
-    # Which top-level clauses come after a `cd`. Only an EARLIER cd scopes a
-    # delete: in `find . -type f | xargs rm; cd build` the cd changes nothing.
+    findings = _check_nested(scan, scoped, depth)
+    # Whether each clause has a `cd` before it. A later one changes nothing.
     clauses = [clause for clause, _ in _split_top_level(scan)]
-    after_cd, seen = [], False
+    after_cd, seen = [], scoped is True
     for clause in clauses:
         after_cd.append(seen)
         toks = _strip_command_prefixes(_tokenize(clause))
-        seen = seen or bool(toks) and _executable_name(toks[0]) == "cd"
+        if toks and _executable_name(toks[0]) == "cd":
+            seen = len(toks) > 1
     for pat, why in WHOLE_DANGER:
         if pat.search(scan):
             findings.append(("DANGER", why))
@@ -1560,7 +1563,7 @@ def check(command: str) -> list[tuple[str, str]]:
     # subdirectory, that ambiguity is gone, which is why `cd ./build &&
     # rm -rf *` is deliberately still clean below -- the user picked the
     # directory on purpose.
-    cd_seen = False
+    cd_seen = scoped is True
 
     for seg in split_segments(scan):
         toks = _strip_command_prefixes(_tokenize(seg))
@@ -1592,14 +1595,14 @@ def check(command: str) -> list[tuple[str, str]]:
         # command-string semantics as a standalone `-c`.
         if verb in SHELL_RUNNERS:
             if command_string := _shell_command_string(verb, toks[1:]):
-                findings.extend(check(command_string))
+                findings.extend(check(command_string, depth=depth + 1))
 
         # `eval STRING` is bash's other "run this text as a command" form.
         # Only the single-string case is handled -- `eval $(cmd)` builds the
         # string dynamically and is the same unresolvable-substitution problem
         # as above, not something a static check can chase.
         if verb == "eval" and toks[1:]:
-            findings.extend(check(" ".join(toks[1:])))
+            findings.extend(check(" ".join(toks[1:]), depth=depth + 1))
             continue
 
         args = toks[1:]
@@ -1625,7 +1628,7 @@ def check(command: str) -> list[tuple[str, str]]:
                     cwd_ascended = True
                 elif target.startswith("/"):
                     cwd_ascended = False   # absolute cd re-anchors the path
-            cd_seen = True
+            cd_seen = bool(args)       # a bare `cd` goes home
             continue
 
         if verb in DESTRUCTIVE_VERBS:
@@ -1636,12 +1639,10 @@ def check(command: str) -> list[tuple[str, str]]:
                     findings.append(("DANGER", f"{verb}: {why}"))
                     hit = True
                     break
-            # The whole-command block-device regex reads raw text, so a quoted
-            # verb (`s'h'red -vzu /dev/sda`) slipped past it; the tokenized verb
-            # does not.
+            # The block-device regex misses a quoted verb (`s'h'red /dev/sda`).
             if not hit and verb == "shred" and any(
                     re.match(r"/dev/(sd|nvme|hd|vd|mmcblk)", a) for a in args):
-                findings.append(("DANGER", "shred: wipes a block device"))
+                findings.append(("DANGER", "wipes a block device"))
                 hit = True
             if not hit and cwd_is_critical and any(
                     ch in a for a in args if not a.startswith("-") for ch in "*?["):
