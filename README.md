@@ -214,7 +214,9 @@ For anyone who wants to reproduce or fork this.
 
 Base is [Qwen2.5-Coder-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct).
 LoRA fine-tune, merged into the base weights in bf16, converted to f16 GGUF,
-then quantized to Q4_K_M.
+then quantized to Q4_K_M. The LoRA adapter, tokenizer, training script and
+training logs are in the [model repo](https://huggingface.co/ThorOdinson246/nl2sh-1.5b-Q4_K_M),
+and the training data is [nl2sh-train](https://huggingface.co/datasets/ThorOdinson246/nl2sh-train).
 
 | | |
 |---|---|
@@ -225,7 +227,7 @@ then quantized to Q4_K_M.
 | batch | 16 x 2 grad accum, seq len 512 |
 | precision | bf16, seed 42 |
 | hardware | one A100 80GB, about an hour |
-| data | 125,770 NL/command pairs |
+| data | 125,770 NL/command pairs ([nl2sh-train](https://huggingface.co/datasets/ThorOdinson246/nl2sh-train)) |
 
 ## Benchmarks
 
@@ -351,7 +353,8 @@ Training data, by measured row share of the 125,770-row pool:
 | command-generation | 7.3% | Apache-2.0 *(declared, unverified)* |
 | git-instruction | 7.1% | MIT *(declared, unverified)* |
 
-Complete training dataset is releasing soon. Keep an eye for it. 👀
+The full training set (123,700 training and 2,070 validation pairs) is on
+Hugging Face as [nl2sh-train](https://huggingface.co/datasets/ThorOdinson246/nl2sh-train).
 
 **Attribution:** includes content from
 [tldr-pages](https://github.com/tldr-pages/tldr) under
