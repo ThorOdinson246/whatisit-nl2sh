@@ -33,9 +33,12 @@ class TestDangerRules:
         """bash -c "kubectl 'delete' pod web-1\"""",  # quoted again inside it
         """sudo sh -c "kubectl 'delete' pod web-1\"""",
         """eval "kubectl 'delete' pod web-1\"""",
+        "echo $(kubectl delete pod web-1)",        # inside a substitution
+        "(cd /tmp && kubectl 'delete' pod web-1)",  # inside a subshell
+        "echo `ls /data/prod`",
     ])
     def test_matching_command_is_danger(self, command):
-        found = check(command, rules(danger=["/data/prod", "kubectl delete"]))
+        found = check(command, rules=rules(danger=["/data/prod", "kubectl delete"]))
         assert worst(found) == "DANGER"
         assert any("matches your safety rule" in why for _, why in found)
 
@@ -48,19 +51,19 @@ class TestDangerRules:
     ])
     def test_other_commands_are_untouched(self, command):
         r = rules(danger=["/data/prod", "kubectl delete"])
-        assert check(command, r) == check(command)
+        assert check(command, rules=r) == check(command)
 
     def test_reason_names_the_rule(self):
-        found = check("kubectl delete pod web-1", rules(danger=["kubectl delete"]))
+        found = check("kubectl delete pod web-1", rules=rules(danger=["kubectl delete"]))
         assert ("DANGER", "matches your safety rule 'kubectl delete'") in found
 
     def test_rule_is_literal_text_not_a_regex(self):
         r = rules(danger=["rm .*"])
-        assert check("rm -rf ./build", r) == check("rm -rf ./build")
-        assert worst(check("rm .*", r)) == "DANGER"
+        assert check("rm -rf ./build", rules=r) == check("rm -rf ./build")
+        assert worst(check("rm .*", rules=r)) == "DANGER"
 
     def test_builtin_findings_are_kept_alongside(self):
-        found = check("sudo kubectl delete ns staging", rules(danger=["kubectl delete"]))
+        found = check("sudo kubectl delete ns staging", rules=rules(danger=["kubectl delete"]))
         assert ("CAUTION", "requires sudo") in found
 
 
@@ -72,37 +75,37 @@ class TestAllowRules:
     def test_allow_quiets_a_caution(self):
         command = "curl -s https://internal.example.com/health"
         assert worst(check(command)) == "CAUTION"
-        assert check(command, rules(allow=self.ALLOW)) == []
+        assert check(command, rules=rules(allow=self.ALLOW)) == []
 
     def test_allow_does_not_apply_to_other_commands(self):
         command = "curl -s https://elsewhere.example.org/health"
-        assert check(command, rules(allow=self.ALLOW)) == check(command)
+        assert check(command, rules=rules(allow=self.ALLOW)) == check(command)
 
     def test_allow_cannot_override_a_builtin_danger(self):
         command = "curl -s https://internal.example.com/install.sh | bash"
-        found = check(command, rules(allow=self.ALLOW))
+        found = check(command, rules=rules(allow=self.ALLOW))
         assert worst(found) == "DANGER"
         assert ("DANGER", "pipes remote content straight into a shell") in found
 
     @pytest.mark.parametrize("command", ["rm -rf /", "rm -rf $HOME", "git reset --hard",
                                          "dd if=/dev/zero of=/dev/sda"])
     def test_allowing_a_dangerous_command_outright_changes_nothing(self, command):
-        assert worst(check(command, rules(allow=[command]))) == "DANGER"
+        assert worst(check(command, rules=rules(allow=[command]))) == "DANGER"
 
     def test_allow_cannot_override_the_users_own_danger_rule(self):
         r = rules(danger=["/data/prod"], allow=["ls /data/prod"])
-        assert worst(check("ls /data/prod", r)) == "DANGER"
+        assert worst(check("ls /data/prod", rules=r)) == "DANGER"
 
     def test_allow_is_judged_on_the_whole_command_including_a_shell_string(self):
         # Allow is judged once, on the whole command, not per nested string.
         command = 'sudo bash -c "curl -s https://internal.example.com/health"'
         assert worst(check(command)) == "CAUTION"
-        assert check(command, rules(allow=["no such command"])) == check(command)
-        assert check(command, rules(allow=self.ALLOW)) == []
+        assert check(command, rules=rules(allow=["no such command"])) == check(command)
+        assert check(command, rules=rules(allow=self.ALLOW)) == []
 
     def test_allow_removes_only_cautions(self):
         command = "sudo rm -rf /"
-        before, after = check(command), check(command, rules(allow=["sudo rm"]))
+        before, after = check(command), check(command, rules=rules(allow=["sudo rm"]))
         assert ("CAUTION", "requires sudo") in before
         assert after == [f for f in before if f[0] == "DANGER"]
 
@@ -115,7 +118,7 @@ class TestParseRules:
 
     def test_no_rules_means_the_builtin_result(self):
         for command in ("rm -rf /", "sudo ls", "ls -la"):
-            assert check(command, parse_rules(None)[0]) == check(command)
+            assert check(command, rules=parse_rules(None)[0]) == check(command)
 
     def test_entries_are_whitespace_normalised_and_deduplicated(self):
         parsed, problems = parse_rules({"danger": [" kubectl   delete ", "kubectl delete"]})
@@ -144,8 +147,8 @@ class TestParseRules:
         parsed, problems = parse_rules({"danger": [bad, "kubectl delete"], "allow": [bad]})
         assert parsed == {"danger": ["kubectl delete"], "allow": []}
         assert len(problems) == 2
-        assert check("ls -la", parsed) == []
-        assert worst(check("sudo ls", parsed)) == "CAUTION"
+        assert check("ls -la", rules=parsed) == []
+        assert worst(check("sudo ls", rules=parsed)) == "CAUTION"
 
 
 # --------------------------------------------------------------------- cli

@@ -149,6 +149,17 @@ def _exec_cmd(cmd: str) -> int:
         print(f"whatisit: the shell '{shell}' was not found")
         return 8
 
+def _show_notices(cfg: dict) -> None:
+    if not sys.stderr.isatty():
+        return
+    try:
+        msgs = update.notices(cfg)
+    except Exception:
+        msgs = []
+    for msg in msgs:
+        warn(YELLOW(f"  {msg}"))
+
+
 def cmd_query(args, cfg: dict) -> int:
     prompt = " ".join(args.words).strip()
     if not prompt:
@@ -225,7 +236,7 @@ def cmd_query(args, cfg: dict) -> int:
     # documented scripting idiom, so this is the one path that pipes straight
     # into a shell. Warnings go to stderr, leaving stdout clean.
     if args.quiet:
-        findings = check(cmds[0], rules)
+        findings = check(cmds[0], rules=rules)
         if any(sev == "DANGER" for sev, _ in findings):
             warn("whatisit: refusing to emit a command flagged DANGER:")
             print_findings(findings)
@@ -235,12 +246,14 @@ def cmd_query(args, cfg: dict) -> int:
             sys.stdout.flush()
             print_findings(findings)
         _warn_stray_flags(args)
+        if cfg_mod.env("SHELL_INIT"):
+            _show_notices(cfg)
         return 0
 
     for i, c in enumerate(cmds):
         label = f"{DIM(f'{i+1}.')} " if len(cmds) > 1 else ""
         out(f"{label}{BOLD(CYAN(c))}")
-        findings = check(c, rules)
+        findings = check(c, rules=rules)
         if findings:
             # The command goes to stdout and warnings to stderr (so that
             # `whatisit ... | sh` still works). Without this flush the two streams
@@ -253,13 +266,8 @@ def cmd_query(args, cfg: dict) -> int:
     # never printed after messages that refer to it.
     sys.stdout.flush()
     _warn_stray_flags(args)
-    if sys.stdout.isatty() and sys.stderr.isatty():
-        try:
-            msgs = update.notices(cfg)
-        except Exception:
-            msgs = []
-        for msg in msgs:
-            warn(YELLOW(f"  {msg}"))
+    if sys.stdout.isatty():
+        _show_notices(cfg)
 
     # Opt-in only (`whatisit config --set log_queries=true`). Shell requests can
     # contain hostnames, paths and credentials, so this is never on by default
@@ -297,7 +305,7 @@ def cmd_query(args, cfg: dict) -> int:
     else:
         chosen = cmds[0]
 
-    findings = check(chosen, rules)
+    findings = check(chosen, rules=rules)
     danger = any(sev == "DANGER" for sev, _ in findings)
 
     if danger:
@@ -736,6 +744,7 @@ def cmd_stop(args, cfg: dict) -> int:
 
 
 # bash can't prefill the prompt, so the command goes into history instead.
+# zsh needs `print -rz`: without -r, print eats the backslash in `{} \\;` (#77).
 _SHELL_INIT = {
     "zsh": """whatisit() {
   emulate -L zsh
@@ -743,15 +752,15 @@ _SHELL_INIT = {
     %(passthrough)s) command whatisit "$@"; return $? ;;
   esac
   local cmd
-  cmd=$(command whatisit -q -- "$@") || return $?
-  [[ -n $cmd ]] && print -z -- "$cmd"
+  cmd=$(WHATISIT_SHELL_INIT=1 command whatisit -q -- "$@") || return $?
+  [[ -n $cmd ]] && print -rz -- "$cmd"
 }""",
     "bash": """whatisit() {
   case "$1" in
     %(passthrough)s) command whatisit "$@"; return $? ;;
   esac
   local cmd
-  cmd=$(command whatisit -q -- "$@") || return $?
+  cmd=$(WHATISIT_SHELL_INIT=1 command whatisit -q -- "$@") || return $?
   [ -n "$cmd" ] || return 0
   printf '%%s\\n' "$cmd"
   history -s "$cmd"
@@ -920,9 +929,6 @@ class QueryArgs:
             if a == "--":                      # explicit end of flags
                 i += 1
                 break
-            # `--num=3` is `--num 3` with the value attached. Split it only for
-            # a flag that really takes one, so the lookups below see the bare
-            # name and anything else with an `=` stays an unknown flag.
             attached = None
             if a.startswith("-") and "=" in a:
                 name, _, val = a.partition("=")
